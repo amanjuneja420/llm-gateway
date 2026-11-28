@@ -49,11 +49,17 @@ Design choices, each on purpose:
   overstate certainty somewhat. The report therefore also shows the
   per-session success range (worst and best session): if those differ a
   lot, trust the pooled interval less.
-- An attempt interrupted before its result is recorded (Ctrl+C, a killed
-  process) is deliberately not logged: it says nothing about the provider.
-- Run sessions one at a time. Two overlapping sessions double the request
-  rate against the same free-tier quota and would log our own 429s as
+- Each attempt is written as "pending" before it is sent and updated with
+  its outcome after, so an attempt cut off by Ctrl+C or a killed process
+  is still on record ("pending"/"interrupted"). Those rows are excluded
+  from success rates (they say nothing about the provider) and counted
+  separately in the report.
+- Only one session can run at a time (an OS file lock on
+  runs/reliability.lock). Two overlapping sessions would double the
+  request rate against the same free-tier quota and log our own 429s as
   provider failures.
+- Models and timeouts come from config.py, the same module main.py uses,
+  so the study can't drift from what the gateway actually runs.
 """
 
 import argparse
@@ -72,19 +78,29 @@ import httpx
 from dotenv import load_dotenv
 
 from backends import Backend, GeminiBackend, GroqBackend, OllamaBackend
+# The exact models and timeouts the gateway runs with, shared with main.py
+# via config.py rather than copied, so a "failure" here is always a call
+# that would have failed over there, and the production models are always
+# among the candidates (see build_candidates()).
+from config import (
+    GEMINI_MODEL,
+    GEMINI_TIMEOUT_SECONDS,
+    GROQ_MODEL,
+    GROQ_TIMEOUT_SECONDS,
+    OLLAMA_TIMEOUT_SECONDS,
+    OLLAMA_URL,
+)
 
 load_dotenv()
 
-# Same values as main.py (not imported from it: importing main.py loads the
-# sentence-transformer model, ~20s, which this script never uses). If
-# main.py's timeouts change, change these too - the point is that a
-# "failure" here is a call that would have failed over there.
-OLLAMA_URL = "http://localhost:11434/api/generate"
-OLLAMA_TIMEOUT_SECONDS = 120.0
-GEMINI_TIMEOUT_SECONDS = 60.0
-GROQ_TIMEOUT_SECONDS = 30.0
-
 RESULTS_DB_PATH = os.path.join("runs", "reliability.db")
+LOCK_PATH = os.path.join("runs", "reliability.lock")
+# Rows written before a call is sent, then updated with its outcome. A row
+# still "pending" or marked "interrupted" was cut off by Ctrl+C or a killed
+# process: it is kept as a record of the attempt but excluded from success
+# rates, since it says nothing about the provider.
+PENDING = "pending"
+INTERRUPTED = "interrupted"
 ERROR_MESSAGE_CHARS = 300
 
 # Short, varied, cheap prompts. Reliability is the question here, not
@@ -103,9 +119,8 @@ PROMPTS = [
     "Name a prime number between 10 and 20.",
 ]
 
-# (tier, chosen_in_main_py, backend factory). Chosen models are the ones
-# main.py actually uses; the others are the alternatives they were picked
-# over, so the study can confirm or overturn the original choice.
+# chosen = the model config.py currently points the gateway at. The others
+# are alternatives, so the study can confirm or overturn that choice.
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY")
 GROQ_API_KEY = os.environ.get("GROQ_API_KEY")
 
@@ -117,27 +132,33 @@ def build_candidates(skip_ollama: bool) -> list[tuple[str, bool, Backend]]:
             ("ollama", True, OllamaBackend("qwen2.5:1.5b", OLLAMA_URL, OLLAMA_TIMEOUT_SECONDS)),
             ("ollama", True, OllamaBackend("qwen2.5:3b", OLLAMA_URL, OLLAMA_TIMEOUT_SECONDS)),
         ]
-    # gemini-2.5-flash (main.py's GEMINI_MODEL when this study began) was
-    # dropped after session 1: all 10 calls returned 404 "no longer
-    # available to new users" - Google retired it, though it still appears
-    # in /v1beta/models. Its session-1 rows stay in the results db. These
-    # are the live text Flash models its replacement is chosen from.
-    # gemini-flash-latest is a moving alias: measured for comparison, but a
-    # pinned versioned name is preferred so the gateway's behavior can't
-    # change underneath it.
+    # Gemini alternatives: the live text Flash models. Session 1 found
+    # gemini-2.5-flash (config.py's GEMINI_MODEL) retired for new users -
+    # 10/10 calls returned 404 while it was still listed in /v1beta/models -
+    # and its replacement is chosen from these. gemini-flash-latest is a
+    # moving alias: measured for comparison, but a pinned versioned name is
+    # preferred so the gateway's behavior can't change underneath it.
+    gemini_models = [
+        "gemini-3.5-flash",
+        "gemini-3.6-flash",
+        "gemini-3.7-flash",
+        "gemini-3.8-flash",
+        "gemini-flash-latest",
+    ]
+    groq_models = ["openai/gpt-oss-20b", "openai/gpt-oss-120b"]
+    # The production model is always measured, whatever config.py says, so
+    # the study can't silently stop covering what the gateway really calls.
+    if GEMINI_MODEL not in gemini_models:
+        gemini_models.insert(0, GEMINI_MODEL)
+    if GROQ_MODEL not in groq_models:
+        groq_models.insert(0, GROQ_MODEL)
     candidates += [
-        ("gemini", False, GeminiBackend(model, GEMINI_API_KEY, GEMINI_TIMEOUT_SECONDS))
-        for model in (
-            "gemini-3.5-flash",
-            "gemini-3.6-flash",
-            "gemini-3.7-flash",
-            "gemini-3.8-flash",
-            "gemini-flash-latest",
-        )
+        ("gemini", model == GEMINI_MODEL, GeminiBackend(model, GEMINI_API_KEY, GEMINI_TIMEOUT_SECONDS))
+        for model in gemini_models
     ]
     candidates += [
-        ("groq", True, GroqBackend("openai/gpt-oss-20b", GROQ_API_KEY, GROQ_TIMEOUT_SECONDS)),
-        ("groq", False, GroqBackend("openai/gpt-oss-120b", GROQ_API_KEY, GROQ_TIMEOUT_SECONDS)),
+        ("groq", model == GROQ_MODEL, GroqBackend(model, GROQ_API_KEY, GROQ_TIMEOUT_SECONDS))
+        for model in groq_models
     ]
     return candidates
 
@@ -195,23 +216,86 @@ def init_results_db(path: str = RESULTS_DB_PATH) -> None:
         conn.close()
 
 
-def log_call(row: dict, path: str = RESULTS_DB_PATH) -> None:
+def start_call(row: dict, path: str = RESULTS_DB_PATH) -> int:
+    """Record an attempt BEFORE it is sent, as pending. Returns its row id.
+    If the process dies mid-call, the row stays pending: the attempt is on
+    record, but report() leaves it out of every success rate."""
     conn = sqlite3.connect(path)
     try:
-        conn.execute(
+        cur = conn.execute(
             """
             INSERT INTO calls (timestamp, run_id, session_label, tier, model, chosen,
                                prompt_index, success, error_class, http_status,
                                latency_ms, error_message)
             VALUES (:timestamp, :run_id, :session_label, :tier, :model, :chosen,
-                    :prompt_index, :success, :error_class, :http_status,
-                    :latency_ms, :error_message)
+                    :prompt_index, 0, :pending, NULL, 0, NULL)
             """,
-            row,
+            {**row, "pending": PENDING},
+        )
+        conn.commit()
+        return cur.lastrowid
+    finally:
+        conn.close()
+
+
+def finish_call(row_id: int, outcome: dict, path: str = RESULTS_DB_PATH) -> None:
+    conn = sqlite3.connect(path)
+    try:
+        conn.execute(
+            """
+            UPDATE calls SET success = :success, error_class = :error_class,
+                             http_status = :http_status, latency_ms = :latency_ms,
+                             error_message = :error_message
+            WHERE id = :id
+            """,
+            {**outcome, "id": row_id},
         )
         conn.commit()
     finally:
         conn.close()
+
+
+class SessionLock:
+    """Only one study session at a time. Two overlapping sessions would
+    double the request rate against the same free-tier quotas and log our
+    own 429s as provider failures. Uses an OS file lock (fcntl on
+    Mac/Linux, msvcrt on Windows), which the OS releases if the process
+    dies - so a crashed session never leaves a stale lock behind."""
+
+    def __init__(self, path: str = LOCK_PATH):
+        self.path = path
+        self._file = None
+
+    def __enter__(self) -> "SessionLock":
+        parent = os.path.dirname(self.path)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        self._file = open(self.path, "a+")
+        try:
+            if os.name == "nt":
+                import msvcrt
+
+                self._file.seek(0)
+                msvcrt.locking(self._file.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(self._file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            self._file.close()
+            raise SystemExit(
+                "Another reliability session is already running (runs/reliability.lock is held). "
+                "Run sessions one at a time. Nothing was run or logged."
+            )
+        return self
+
+    def __exit__(self, *exc) -> None:
+        if os.name == "nt":
+            import msvcrt
+
+            self._file.seek(0)
+            msvcrt.locking(self._file.fileno(), msvcrt.LK_UNLCK, 1)
+        self._file.close()
 
 
 async def one_call(backend: Backend, prompt: str) -> tuple[bool, str | None, int | None, float, str | None]:
@@ -236,6 +320,11 @@ async def run_session(session_label: str, calls: int, cloud_interval: float, ski
         # Refuse to start rather than log a session of "missing_key"
         # failures - that would measure our setup, not the providers.
         raise SystemExit(f"{', '.join(missing)} not set in .env - see .env.example. Nothing was run or logged.")
+    with SessionLock():
+        await _run_locked(session_label, calls, cloud_interval, skip_ollama)
+
+
+async def _run_locked(session_label: str, calls: int, cloud_interval: float, skip_ollama: bool) -> None:
     init_results_db()
     candidates = build_candidates(skip_ollama)
     # One id per invocation, so two runs that reuse a label still count as
@@ -253,9 +342,7 @@ async def run_session(session_label: str, calls: int, cloud_interval: float, ski
             round_order = list(candidates)
             rng.shuffle(round_order)
             for tier, chosen, backend in round_order:
-                ok, error_class, status, latency_ms, message = await one_call(backend, PROMPTS[prompt_index])
-                done += 1
-                log_call({
+                row_id = start_call({
                     "timestamp": datetime.now(timezone.utc).isoformat(),
                     "run_id": run_id,
                     "session_label": session_label,
@@ -263,6 +350,19 @@ async def run_session(session_label: str, calls: int, cloud_interval: float, ski
                     "model": backend.model,
                     "chosen": int(chosen),
                     "prompt_index": prompt_index,
+                })
+                try:
+                    ok, error_class, status, latency_ms, message = await one_call(backend, PROMPTS[prompt_index])
+                except BaseException:
+                    # Ctrl+C / cancellation mid-call: mark the attempt as
+                    # interrupted (excluded from success rates), then stop.
+                    finish_call(row_id, {
+                        "success": 0, "error_class": INTERRUPTED, "http_status": None,
+                        "latency_ms": 0, "error_message": None,
+                    })
+                    raise
+                done += 1
+                finish_call(row_id, {
                     "success": int(ok),
                     "error_class": error_class,
                     "http_status": status,
@@ -310,7 +410,12 @@ def report(path: str = RESULTS_DB_PATH) -> None:
     try:
         rows = conn.execute(
             "SELECT tier, model, chosen, success, error_class, latency_ms, run_id FROM calls"
+            " WHERE error_class IS NULL OR error_class NOT IN (?, ?)",
+            (PENDING, INTERRUPTED),
         ).fetchall()
+        cut_off = conn.execute(
+            "SELECT COUNT(*) FROM calls WHERE error_class IN (?, ?)", (PENDING, INTERRUPTED)
+        ).fetchone()[0]
     finally:
         conn.close()
 
@@ -347,6 +452,8 @@ def report(path: str = RESULTS_DB_PATH) -> None:
     print("=" * width)
     print("Success = generate() returned within main.py's timeout for that tier (i.e. would NOT have failed over).")
     print("p50/p95 are over successful calls only. With n~50, p95 is roughly the 3rd-slowest call - treat it as rough.")
+    if cut_off:
+        print(f"{cut_off} attempt(s) were cut off by an interrupted session and are excluded above.")
     print("Wilson assumes independent calls; failures are bursty, so if the per-session range is wide, trust the CI less.")
 
 
