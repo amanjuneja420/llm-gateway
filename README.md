@@ -218,10 +218,10 @@ The cloud models in the failover chain were first picked from small live smoke t
 
 **Method:**
 - Six candidates: both local Qwen models, `gemini-2.5-flash` (chosen) vs `gemini-3.8-flash`, and `openai/gpt-oss-20b` (chosen) vs `openai/gpt-oss-120b`. Calls go through `backends.py`'s real `Backend` classes with the same timeouts as `main.py` (120s / 60s / 30s), so a "failure" here is exactly a call that would have failed over.
-- Candidates are interleaved round-robin, so a provider's bad few minutes hits every candidate rather than whichever one happened to be running.
+- Candidates are interleaved in rounds with the order shuffled each round, so a provider's bad few minutes hits every candidate rather than whichever one happened to be running, and no candidate always goes first.
 - One run is one session (default 10 calls per candidate). The protocol is 5 sessions at different times of day and on different days, for ~50 calls per candidate, because outages and rate limiting are bursty and time-dependent.
 - Every call is appended to `runs/reliability.db` as it happens, so a killed session keeps what it already did. Failures are classified as timeout, connect_error, http_429, http_5xx, http_4xx, bad_response or other. A 429 (our own free-tier quota) and a 503 (the provider is overloaded) mean different things for a failover tier.
-- `--report` prints each candidate's success rate with a Wilson 95% interval and p50/p95 latency of successful calls.
+- `--report` prints each candidate's success rate with a Wilson 95% interval, the worst and best session's success rate, and p50/p95 latency of successful calls. Wilson assumes independent calls, and outages are bursty, so a wide per-session range means the pooled interval is too optimistic. Sessions should run one at a time so they don't share a free-tier quota.
 
 **Results:** not run yet. This section will be replaced with the real `--report` output once the 5 sessions are done, whichever way the comparison goes.
 

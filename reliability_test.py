@@ -21,12 +21,12 @@ Design choices, each on purpose:
   timeouts main.py uses (120s / 60s / 30s), so "failed" here means exactly
   what it means in the failover chain: this call would have fallen through
   to the next tier.
-- Candidates are interleaved round-robin (call 1 to every candidate, then
+- Candidates are interleaved in rounds (call 1 to every candidate, then
   call 2 to every candidate, ...) rather than 50 calls to one model then 50
-  to the next. A provider having a bad ten minutes then hits every
-  candidate roughly equally instead of whichever one happened to be running
-  at that moment - the same reason you randomize treatment order in an
-  experiment.
+  to the next, and the order within each round is shuffled. A provider
+  having a bad ten minutes then hits every candidate roughly equally,
+  and no candidate is always called first or always right after its
+  rival - the same reason you randomize treatment order in an experiment.
 - One run is one "session" (default 10 calls per candidate). The intended
   protocol is 5 sessions at different times of day / days of the week, for
   ~50 calls per candidate - provider outages and rate limiting are bursty
@@ -44,15 +44,28 @@ Design choices, each on purpose:
   interval, not just a percentage: 50/50 successes is a lower bound of
   ~92.9%, not "100% reliable", and the interval is what makes two
   candidates' numbers honestly comparable at this sample size.
+- The Wilson interval assumes independent calls, and provider failures
+  are bursty (an outage fails several calls in a row), so pooled calls
+  overstate certainty somewhat. The report therefore also shows the
+  per-session success range (worst and best session): if those differ a
+  lot, trust the pooled interval less.
+- An attempt interrupted before its result is recorded (Ctrl+C, a killed
+  process) is deliberately not logged: it says nothing about the provider.
+- Run sessions one at a time. Two overlapping sessions double the request
+  rate against the same free-tier quota and would log our own 429s as
+  provider failures.
 """
 
 import argparse
 import asyncio
+import json
 import math
 import os
+import random
 import sqlite3
 import statistics
 import time
+import uuid
 from datetime import datetime, timezone
 
 import httpx
@@ -126,9 +139,10 @@ def classify_error(exc: BaseException) -> tuple[str, int | None]:
         if status >= 500:
             return "http_5xx", status
         return "http_4xx", status
-    if isinstance(exc, (KeyError, IndexError, TypeError)):
-        # A 200 whose body didn't have the expected shape - e.g. a Gemini
-        # reply with no text part (a safety block looks like this).
+    if isinstance(exc, (KeyError, IndexError, TypeError, json.JSONDecodeError)):
+        # A 200 whose body wasn't valid JSON or didn't have the expected
+        # shape - e.g. a Gemini reply with no text part (a safety block
+        # looks like this).
         return "bad_response", None
     if isinstance(exc, RuntimeError) and "API_KEY is not set" in str(exc):
         return "missing_key", None
@@ -136,7 +150,9 @@ def classify_error(exc: BaseException) -> tuple[str, int | None]:
 
 
 def init_results_db(path: str = RESULTS_DB_PATH) -> None:
-    os.makedirs(os.path.dirname(path), exist_ok=True)
+    parent = os.path.dirname(path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
     conn = sqlite3.connect(path)
     try:
         conn.execute(
@@ -144,6 +160,7 @@ def init_results_db(path: str = RESULTS_DB_PATH) -> None:
             CREATE TABLE IF NOT EXISTS calls (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 timestamp TEXT NOT NULL,
+                run_id TEXT NOT NULL,
                 session_label TEXT NOT NULL,
                 tier TEXT NOT NULL,
                 model TEXT NOT NULL,
@@ -167,10 +184,10 @@ def log_call(row: dict, path: str = RESULTS_DB_PATH) -> None:
     try:
         conn.execute(
             """
-            INSERT INTO calls (timestamp, session_label, tier, model, chosen,
+            INSERT INTO calls (timestamp, run_id, session_label, tier, model, chosen,
                                prompt_index, success, error_class, http_status,
                                latency_ms, error_message)
-            VALUES (:timestamp, :session_label, :tier, :model, :chosen,
+            VALUES (:timestamp, :run_id, :session_label, :tier, :model, :chosen,
                     :prompt_index, :success, :error_class, :http_status,
                     :latency_ms, :error_message)
             """,
@@ -205,19 +222,26 @@ async def run_session(session_label: str, calls: int, cloud_interval: float, ski
         raise SystemExit(f"{', '.join(missing)} not set in .env - see .env.example. Nothing was run or logged.")
     init_results_db()
     candidates = build_candidates(skip_ollama)
+    # One id per invocation, so two runs that reuse a label still count as
+    # two sessions in the report.
+    run_id = uuid.uuid4().hex
+    rng = random.Random(run_id)
     total = calls * len(candidates)
-    print(f"Session '{session_label}': {calls} calls x {len(candidates)} candidates = {total} calls")
+    print(f"Session '{session_label}' (run {run_id[:8]}): {calls} calls x {len(candidates)} candidates = {total} calls")
     print(f"Results append to {RESULTS_DB_PATH}\n")
 
     done = 0
     try:
         for i in range(calls):
             prompt_index = i % len(PROMPTS)
-            for tier, chosen, backend in candidates:
+            round_order = list(candidates)
+            rng.shuffle(round_order)
+            for tier, chosen, backend in round_order:
                 ok, error_class, status, latency_ms, message = await one_call(backend, PROMPTS[prompt_index])
                 done += 1
                 log_call({
                     "timestamp": datetime.now(timezone.utc).isoformat(),
+                    "run_id": run_id,
                     "session_label": session_label,
                     "tier": tier,
                     "model": backend.model,
@@ -269,38 +293,45 @@ def report(path: str = RESULTS_DB_PATH) -> None:
     conn = sqlite3.connect(path)
     try:
         rows = conn.execute(
-            "SELECT tier, model, chosen, success, error_class, latency_ms, session_label FROM calls"
+            "SELECT tier, model, chosen, success, error_class, latency_ms, run_id FROM calls"
         ).fetchall()
     finally:
         conn.close()
 
     by_model: dict[tuple[str, str, int], list[tuple]] = {}
-    for tier, model, chosen, success, error_class, latency_ms, session_label in rows:
-        by_model.setdefault((tier, model, chosen), []).append((success, error_class, latency_ms, session_label))
+    for tier, model, chosen, success, error_class, latency_ms, run_id in rows:
+        by_model.setdefault((tier, model, chosen), []).append((success, error_class, latency_ms, run_id))
 
-    print("=" * 112)
+    width = 128
+    print("=" * width)
     print("BACKEND RELIABILITY (all sessions in runs/reliability.db)")
-    print("=" * 112)
+    print("=" * width)
     print(f"{'tier':<7} {'model':<22} {'chosen':<7} {'n':>4} {'sessions':>8} {'success':>8} "
-          f"{'95% CI (Wilson)':>17} {'p50 ms':>9} {'p95 ms':>9}  failures")
-    print("-" * 112)
+          f"{'95% CI (Wilson)':>17} {'per-session':>15} {'p50 ms':>9} {'p95 ms':>9}  failures")
+    print("-" * width)
     for (tier, model, chosen), calls in sorted(by_model.items()):
         n = len(calls)
         successes = sum(c[0] for c in calls)
         low, high = wilson_interval(successes, n)
         ok_latencies = [c[2] for c in calls if c[0]]
         sessions = len({c[3] for c in calls})
+        per_session: dict[str, list[int]] = {}
+        for c in calls:
+            per_session.setdefault(c[3], []).append(c[0])
+        session_rates = [sum(v) / len(v) for v in per_session.values()]
+        session_range = f"{min(session_rates):.0%}-{max(session_rates):.0%}"
         failures: dict[str, int] = {}
         for c in calls:
             if not c[0]:
                 failures[c[1]] = failures.get(c[1], 0) + 1
         failure_text = ", ".join(f"{k}={v}" for k, v in sorted(failures.items())) or "-"
         print(f"{tier:<7} {model:<22} {'yes' if chosen else 'no':<7} {n:>4} {sessions:>8} "
-              f"{successes / n:>8.1%} {f'{low:.1%}-{high:.1%}':>17} "
+              f"{successes / n:>8.1%} {f'{low:.1%}-{high:.1%}':>17} {session_range:>15} "
               f"{percentile(ok_latencies, 50):>9.0f} {percentile(ok_latencies, 95):>9.0f}  {failure_text}")
-    print("=" * 112)
+    print("=" * width)
     print("Success = generate() returned within main.py's timeout for that tier (i.e. would NOT have failed over).")
     print("p50/p95 are over successful calls only. With n~50, p95 is roughly the 3rd-slowest call - treat it as rough.")
+    print("Wilson assumes independent calls; failures are bursty, so if the per-session range is wide, trust the CI less.")
 
 
 def main() -> None:
