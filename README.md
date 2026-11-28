@@ -230,7 +230,28 @@ Two changes came out of it:
 - `GET /health?deep=true` now sends one tiny real generation to the exact Gemini and Groq models the chain uses, so a retired or misnamed model shows as `"down"`. Plain `/health` is unchanged (reachability only). Deep mode costs one small request of quota per tier, so it is opt-in.
 - `gemini-2.5-flash` was dropped from the study, and its replacement is being chosen from the live Flash models above by the remaining sessions. `GEMINI_MODEL` will be switched to the measured winner, not to the model Google's error message suggests, because that model just went 0/10.
 
-**Results:** session 1 of 5 done (above). The full `--report` table goes here once all sessions are finished, whichever way the comparison goes.
+**Interim results after sessions 1-2 (both 2026-11-28, Saturday evening; 220 calls):**
+
+| Tier | Model | Success | 95% CI (Wilson) | p50 | p95 | Failures |
+|---|---|---|---|---|---|---|
+| ollama | qwen2.5:1.5b | 20/20 | 83.9-100% | 1.1 s | 4.1 s | - |
+| ollama | qwen2.5:3b | 20/20 | 83.9-100% | 2.9 s | 9.9 s | - |
+| gemini | gemini-2.5-flash (was GEMINI_MODEL) | 0/20 | 0-16.1% | - | - | 404 x20 (retired) |
+| gemini | gemini-3.5-flash | 4/10 | 16.8-68.7% | 27.7 s | 38.3 s | 503 x2, timeout x4 |
+| gemini | gemini-3.6-flash | 4/10 | 16.8-68.7% | 28.5 s | 43.4 s | timeout x6 |
+| gemini | gemini-3.7-flash | 0/10 | 0-27.8% | - | - | 429 x5, 503 x3, timeout x2 |
+| gemini | gemini-3.8-flash | 0/20 | 0-16.1% | - | - | 429 x6, 503 x8, timeout x6 |
+| gemini | gemini-flash-latest | 0/10 | 0-27.8% | - | - | 429 x6, 503 x2, timeout x2 |
+| groq | openai/gpt-oss-20b (GROQ_MODEL) | 20/20 | 83.9-100% | 0.65 s | 0.85 s | - |
+| groq | openai/gpt-oss-120b | 20/20 | 83.9-100% | 0.67 s | 0.88 s | - |
+
+What this shows, and what it doesn't:
+- `GEMINI_MODEL` is now `gemini-3.5-flash`, provisionally. It tied 3.6-flash on success and had the shorter tail. It will be re-checked against the remaining sessions.
+- On this free-tier key the Gemini tier is weak whichever model is picked: at best 4/10, and ~28 s per successful call against a 60 s timeout. In practice Groq (40/40, ~0.65 s) is what makes failover reliable.
+- Caveat: all six Gemini candidates share one free-tier key, so some of the 429s may be our own per-project quota rather than provider unreliability. The 503s and timeouts are the provider's. Both sessions are from one Saturday evening, so the remaining sessions (night and morning) test whether this was peak-time load.
+- A data-driven follow-up, not made here: put Groq before Gemini in the chain. On these numbers that would cut worst-case failover latency from ~60 s to under 1 s.
+
+The full table across all sessions replaces this one once they're done.
 
 ## Results & verification
 

@@ -38,7 +38,13 @@ OLLAMA_TIMEOUT_SECONDS = 120.0
 #      was still listed in /v1beta/models. Its replacement is being chosen
 #      by the remaining reliability sessions (see README's "Backend
 #      reliability study"), not by guessing.
-GEMINI_MODEL = "gemini-2.5-flash"
+#   6. gemini-3.5-flash (current, provisional) - after sessions 1-2
+#      (2026-11-28 evening), tied best with 3.6-flash at 4/10 successes and
+#      had the lower latency tail (p95 ~38s vs ~43s). 3.7-flash, 3.8-flash
+#      and gemini-flash-latest went 0/10+ (429s, 503s, timeouts). Gemini is
+#      a weak middle tier on the free plan either way; Groq went 40/40.
+#      Re-checked against the remaining sessions before the PR merges.
+GEMINI_MODEL = "gemini-3.5-flash"
 GEMINI_TIMEOUT_SECONDS = 60.0
 
 # Picked by querying Groq's live /openai/v1/models list for this key rather
