@@ -117,9 +117,25 @@ def build_candidates(skip_ollama: bool) -> list[tuple[str, bool, Backend]]:
             ("ollama", True, OllamaBackend("qwen2.5:1.5b", OLLAMA_URL, OLLAMA_TIMEOUT_SECONDS)),
             ("ollama", True, OllamaBackend("qwen2.5:3b", OLLAMA_URL, OLLAMA_TIMEOUT_SECONDS)),
         ]
+    # gemini-2.5-flash (main.py's GEMINI_MODEL when this study began) was
+    # dropped after session 1: all 10 calls returned 404 "no longer
+    # available to new users" - Google retired it, though it still appears
+    # in /v1beta/models. Its session-1 rows stay in the results db. These
+    # are the live text Flash models its replacement is chosen from.
+    # gemini-flash-latest is a moving alias: measured for comparison, but a
+    # pinned versioned name is preferred so the gateway's behavior can't
+    # change underneath it.
     candidates += [
-        ("gemini", True, GeminiBackend("gemini-2.5-flash", GEMINI_API_KEY, GEMINI_TIMEOUT_SECONDS)),
-        ("gemini", False, GeminiBackend("gemini-3.8-flash", GEMINI_API_KEY, GEMINI_TIMEOUT_SECONDS)),
+        ("gemini", False, GeminiBackend(model, GEMINI_API_KEY, GEMINI_TIMEOUT_SECONDS))
+        for model in (
+            "gemini-3.5-flash",
+            "gemini-3.6-flash",
+            "gemini-3.7-flash",
+            "gemini-3.8-flash",
+            "gemini-flash-latest",
+        )
+    ]
+    candidates += [
         ("groq", True, GroqBackend("openai/gpt-oss-20b", GROQ_API_KEY, GROQ_TIMEOUT_SECONDS)),
         ("groq", False, GroqBackend("openai/gpt-oss-120b", GROQ_API_KEY, GROQ_TIMEOUT_SECONDS)),
     ]

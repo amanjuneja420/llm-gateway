@@ -266,34 +266,65 @@ async def _check_ollama_health() -> str:
         return "down"
 
 
-async def _check_gemini_health() -> str:
+# Deep checks: one tiny real generation against the exact model the
+# failover chain uses. The shallow models-list check below can't catch a
+# retired model - reliability_test.py's session 1 found gemini-2.5-flash
+# still listed in /v1beta/models while every generateContent call to it
+# returned 404, so a shallow /health reported "up" for a tier that could
+# not serve a single request. Deep mode costs one small request of quota
+# per tier per call, which is why it's opt-in (?deep=true) rather than the
+# default.
+GEMINI_GENERATE_URL = (
+    f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent"
+)
+GROQ_CHAT_URL = "https://api.groq.com/openai/v1/chat/completions"
+HEALTH_PROBE_PROMPT = "Reply with the word ok."
+
+
+async def _check_gemini_health(deep: bool = False) -> str:
     if not GEMINI_API_KEY:
         return "unconfigured"
     try:
         async with httpx.AsyncClient(timeout=HEALTH_CHECK_TIMEOUT_SECONDS) as client:
-            resp = await client.get(
-                GEMINI_MODELS_URL, headers={"x-goog-api-key": GEMINI_API_KEY}
-            )
+            if deep:
+                resp = await client.post(
+                    GEMINI_GENERATE_URL,
+                    headers={"x-goog-api-key": GEMINI_API_KEY},
+                    json={"contents": [{"parts": [{"text": HEALTH_PROBE_PROMPT}]}]},
+                )
+            else:
+                resp = await client.get(
+                    GEMINI_MODELS_URL, headers={"x-goog-api-key": GEMINI_API_KEY}
+                )
             return "up" if resp.status_code == 200 else "down"
     except Exception:
         return "down"
 
 
-async def _check_groq_health() -> str:
+async def _check_groq_health(deep: bool = False) -> str:
     if not GROQ_API_KEY:
         return "unconfigured"
     try:
         async with httpx.AsyncClient(timeout=HEALTH_CHECK_TIMEOUT_SECONDS) as client:
-            resp = await client.get(
-                GROQ_MODELS_URL, headers={"Authorization": f"Bearer {GROQ_API_KEY}"}
-            )
+            headers = {"Authorization": f"Bearer {GROQ_API_KEY}"}
+            if deep:
+                resp = await client.post(
+                    GROQ_CHAT_URL,
+                    headers=headers,
+                    json={
+                        "model": GROQ_MODEL,
+                        "messages": [{"role": "user", "content": HEALTH_PROBE_PROMPT}],
+                    },
+                )
+            else:
+                resp = await client.get(GROQ_MODELS_URL, headers=headers)
             return "up" if resp.status_code == 200 else "down"
     except Exception:
         return "down"
 
 
 @app.get("/health")
-async def health() -> dict:
+async def health(deep: bool = False) -> dict:
     """
     Lightweight reachability check for all three backends - lists models
     rather than generating anything, so it's fast and doesn't cost
@@ -305,12 +336,21 @@ async def health() -> dict:
     a sequential worst case (all three actually timing out) took up to 15s
     for one /health call; concurrently, the same worst case takes ~5s -
     however long the single slowest check takes, not the sum of all three.
+
+    Default (shallow) = liveness: can we reach each service at all. With
+    ?deep=true = readiness for the cloud tiers: one tiny real generation
+    against the exact GEMINI_MODEL / GROQ_MODEL the failover chain uses, so
+    a retired or misnamed model reports "down" instead of "up" (see the
+    comment above _check_gemini_health for the incident that motivated it).
+    Ollama stays a /api/tags check either way - a real local generation on
+    CPU can take longer than the 5s health timeout.
     """
     ollama_status, gemini_status, groq_status = await asyncio.gather(
-        _check_ollama_health(), _check_gemini_health(), _check_groq_health()
+        _check_ollama_health(), _check_gemini_health(deep), _check_groq_health(deep)
     )
     return {
         "gateway": "up",
+        "mode": "deep" if deep else "shallow",
         "ollama": ollama_status,
         "gemini": gemini_status,
         "groq": groq_status,

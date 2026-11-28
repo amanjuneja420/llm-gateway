@@ -72,7 +72,7 @@ Edit `.env` and put real `GEMINI_API_KEY` / `GROQ_API_KEY` values in place of th
 ```bash
 venv\Scripts\python -m uvicorn main:app --port 8000
 ```
-First startup takes ~20–25 seconds while the embedding model loads into memory (and, if a cache was previously saved, while it's reloaded from disk). Leave this running in its own terminal. `curl http://localhost:8000/health` is a quick way to confirm all three backends are reachable.
+First startup takes ~20–25 seconds while the embedding model loads into memory (and, if a cache was previously saved, while it's reloaded from disk). Leave this running in its own terminal. `curl http://localhost:8000/health` is a quick way to confirm all three backends are reachable. `curl "http://localhost:8000/health?deep=true"` also sends one tiny real generation to each cloud model, which catches a retired model that is still listed.
 
 **5. In a second terminal, run the benchmark:**
 ```bash
@@ -217,13 +217,19 @@ The gateway tries three backends in a fixed order, stopping at the first success
 The cloud models in the failover chain were first picked from small live smoke tests: `gemini-2.5-flash` went 4/4 while `gemini-3.8-flash` returned 503 on 4 of 6 calls, and `gpt-oss-20b` passed 3/3 test prompts. That was enough to reject a clearly broken candidate, but not to say how reliable the survivors are. A Wilson 95% interval on 4/4 successes is 51%-100%, so "4 for 4" alone can't separate a 99%-reliable model from a coin flip. [`reliability_test.py`](reliability_test.py) re-checks those picks with a larger, logged sample. It was added after the original choice, and it tests the rejected alternatives too, so the result can confirm the choice or overturn it.
 
 **Method:**
-- Six candidates: both local Qwen models, `gemini-2.5-flash` (chosen) vs `gemini-3.8-flash`, and `openai/gpt-oss-20b` (chosen) vs `openai/gpt-oss-120b`. Calls go through `backends.py`'s real `Backend` classes with the same timeouts as `main.py` (120s / 60s / 30s), so a "failure" here is exactly a call that would have failed over.
+- Candidates: both local Qwen models; the live text Gemini Flash models (`gemini-3.5-flash`, `3.6-flash`, `3.7-flash`, `3.8-flash` and the moving alias `gemini-flash-latest`); and `openai/gpt-oss-20b` (chosen) vs `openai/gpt-oss-120b`. Session 1 also included `gemini-2.5-flash`, which was then the chosen model; see the finding below. Calls go through `backends.py`'s real `Backend` classes with the same timeouts as `main.py` (120s / 60s / 30s), so a "failure" here is exactly a call that would have failed over.
 - Candidates are interleaved in rounds with the order shuffled each round, so a provider's bad few minutes hits every candidate rather than whichever one happened to be running, and no candidate always goes first.
 - One run is one session (default 10 calls per candidate). The protocol is 5 sessions at different times of day and on different days, for ~50 calls per candidate, because outages and rate limiting are bursty and time-dependent.
 - Every call is appended to `runs/reliability.db` as it happens, so a killed session keeps what it already did. Failures are classified as timeout, connect_error, http_429, http_5xx, http_4xx, bad_response or other. A 429 (our own free-tier quota) and a 503 (the provider is overloaded) mean different things for a failover tier.
 - `--report` prints each candidate's success rate with a Wilson 95% interval, the worst and best session's success rate, and p50/p95 latency of successful calls. Wilson assumes independent calls, and outages are bursty, so a wide per-session range means the pooled interval is too optimistic. Sessions should run one at a time so they don't share a free-tier quota.
 
-**Results:** not run yet. This section will be replaced with the real `--report` output once the 5 sessions are done, whichever way the comparison goes.
+**Finding from session 1 (2026-11-28): the Gemini failover tier was silently dead.** `gemini-2.5-flash`, which `main.py` used as `GEMINI_MODEL`, failed all 10 calls with HTTP 404. Google's error body: "This model models/gemini-2.5-flash is no longer available to new users. Please update your code to use models/gemini-3.8-flash". The API key was valid. The model was still listed in `GET /v1beta/models`, so `GET /health` kept reporting Gemini as `"up"` while every real failover to it failed and fell through to Groq. In the same session Groq and both Qwen models went 10/10, and `gemini-3.8-flash` went 0/10 (7 of 503, 3 timeouts).
+
+Two changes came out of it:
+- `GET /health?deep=true` now sends one tiny real generation to the exact Gemini and Groq models the chain uses, so a retired or misnamed model shows as `"down"`. Plain `/health` is unchanged (reachability only). Deep mode costs one small request of quota per tier, so it is opt-in.
+- `gemini-2.5-flash` was dropped from the study, and its replacement is being chosen from the live Flash models above by the remaining sessions. `GEMINI_MODEL` will be switched to the measured winner, not to the model Google's error message suggests, because that model just went 0/10.
+
+**Results:** session 1 of 5 done (above). The full `--report` table goes here once all sessions are finished, whichever way the comparison goes.
 
 ## Results & verification
 
