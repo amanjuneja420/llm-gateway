@@ -589,20 +589,24 @@ async def chat(
     # Not in the cache - but maybe a near-identical prompt is already being
     # answered by another request. If so, wait for that answer instead of
     # calling a backend again (single-flight; see _inflight above).
-    leader = _find_inflight(query_embedding)
-    if leader is not None:
+    shared = None
+    while (leader := _find_inflight(query_embedding)) is not None:
         # shield: if THIS client goes away, don't cancel the shared Future
         # other requests are waiting on. If the leader failed, its error
         # (e.g. the all-backends-failed 502) is raised here too, so
         # followers never hang.
         try:
             shared = await asyncio.shield(leader)
+            break
         except asyncio.CancelledError:
-            if not leader.cancelled():
-                raise  # this request itself was cancelled
-            shared = None  # the leader was cancelled, not failed: answer it ourselves below
-    else:
-        shared = None
+            this_task = asyncio.current_task()
+            if not leader.cancelled() or (this_task is not None and getattr(this_task, "cancelling", lambda: 0)()):
+                raise  # this request itself was cancelled - never start a model call for it
+            # The leader was cancelled, not failed. Loop and look again
+            # instead of calling the model directly: the first follower to
+            # wake finds nothing in flight and becomes the new leader
+            # (registering synchronously below), and every other follower
+            # then finds it and waits on it - one replacement call, not N.
     if shared is not None:
         latency_ms = (time.perf_counter() - start) * 1000
         # Logged and returned as a cache hit: no model call was made for
