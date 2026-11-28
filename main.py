@@ -94,7 +94,7 @@ from config import (
     OLLAMA_URL,
 )
 from rate_limiter import RateLimiter
-from cache import SemanticCache
+from cache import SIMILARITY_THRESHOLD, SemanticCache
 from db import init_db, log_request
 from router import route
 
@@ -139,6 +139,33 @@ ANONYMOUS_CLIENT_KEY = "anonymous"
 # Loaded once at startup - loading the sentence-transformer per request would
 # dominate latency and defeat the point of caching.
 cache = SemanticCache()
+
+# Single-flight registry for cache misses - the fix for the race that
+# load_test.py found (README "Real concurrent load test", Finding 1).
+# chat() used to do find() -> await backend (seconds to minutes) -> add(),
+# so N near-identical requests arriving together all missed and all called
+# the model. Now the first miss registers here as "in flight", with a
+# Future that will hold its answer; any later request whose embedding is
+# >= SIMILARITY_THRESHOLD to an in-flight prompt awaits that Future instead
+# of calling a backend. Matching is by embedding, the same test the cache
+# uses, because the cache matches by meaning, not exact text.
+#
+# Why no lock: find() + _find_inflight() + registering are all synchronous
+# (no await between them), and asyncio only switches coroutines at an
+# await, so two requests can't both see "nothing in flight" and both
+# become the leader. Same idea as the deep /health single-flight below.
+# Scope: one process. Multiple uvicorn workers would each have their own
+# registry (and their own cache); that would need a shared store.
+_inflight: dict[str, tuple] = {}  # request_id -> (embedding, asyncio.Future)
+
+
+def _find_inflight(embedding) -> "asyncio.Future | None":
+    best_future, best_score = None, SIMILARITY_THRESHOLD
+    for other_embedding, future in _inflight.values():
+        score = float(other_embedding @ embedding)
+        if score >= best_score:
+            best_future, best_score = future, score
+    return best_future
 
 rate_limiter = RateLimiter(capacity=RATE_LIMIT_REQUESTS, window_seconds=RATE_LIMIT_WINDOW_SECONDS)
 
@@ -416,6 +443,74 @@ async def health(deep: bool = False) -> dict:
     }
 
 
+async def _generate_with_failover(req: "ChatRequest", router: str, request_id: str) -> dict:
+    """The cache-miss path of chat(): route, then walk the failover chain."""
+    routed_model, router_mode_used = route_prompt(req.prompt, router)
+    # Three-tier failover chain, tried in order, stopping at the first
+    # success. This is still NOT a circuit breaker - no failure counter, no
+    # open/half-open state, no cooldown. Every request independently starts
+    # at Ollama; only that one request's own failures decide how far down
+    # the chain it falls. "Fails" means any exception out of generate() -
+    # a raised error (connection refused, HTTP 4xx/5xx) or a timeout past
+    # that backend's own configured timeout (OLLAMA_TIMEOUT_SECONDS is also
+    # the original failover trigger threshold from Phase 0).
+    backend_chain = [
+        ("ollama", ollama_backends[routed_model]),
+        ("gemini", gemini_backend),
+        ("groq", groq_backend),
+    ]
+
+    served_by = None
+    model_used = None
+    response_text = None
+    load_duration_ms = None
+    eval_count = None
+    eval_duration_ms = None
+    failures = []
+
+    for tier_name, backend in backend_chain:
+        try:
+            backend_response = await backend.generate(req.prompt)
+        except Exception as exc:
+            failures.append(f"{tier_name} ({type(exc).__name__})")
+            print(f"[{request_id}] {tier_name} backend failed: {type(exc).__name__}: {exc}")
+            continue
+
+        served_by = tier_name
+        model_used = backend_response.model_name
+        response_text = backend_response.text
+        load_duration_ms = backend_response.load_duration_ms
+        eval_count = backend_response.eval_count
+        eval_duration_ms = backend_response.eval_duration_ms
+        break
+
+    if served_by is None:
+        # All three backends failed for this request - a clear 502 instead
+        # of an unhandled exception turning into a generic 500. Nothing is
+        # cached or logged to gateway.db in this case, same as a validation
+        # failure above: there's no successful response to record.
+        raise HTTPException(
+            status_code=502,
+            detail=f"All backends failed for this request: {'; '.join(failures)}",
+        )
+
+    # Explicit membership check, not `served_by != "ollama"`: failed_over
+    # means "an actual backend failover occurred", true only for gemini/groq.
+    # served_by can't be "cache" here (that path already returned above),
+    # but spelling it out this way doesn't rely on that being true forever.
+    failed_over = served_by in ("gemini", "groq")
+    return {
+        "served_by": served_by,
+        "model_used": model_used,
+        "response_text": response_text,
+        "load_duration_ms": load_duration_ms,
+        "eval_count": eval_count,
+        "eval_duration_ms": eval_duration_ms,
+        "failed_over": failed_over,
+        "router_mode": router_mode_used,
+    }
+
+
 @app.post("/chat", response_model=ChatResponse)
 async def chat(
     req: ChatRequest,
@@ -491,62 +586,80 @@ async def chat(
             request_id=request_id,
         )
 
-    routed_model, router_mode_used = route_prompt(req.prompt, router)
-    # Three-tier failover chain, tried in order, stopping at the first
-    # success. This is still NOT a circuit breaker - no failure counter, no
-    # open/half-open state, no cooldown. Every request independently starts
-    # at Ollama; only that one request's own failures decide how far down
-    # the chain it falls. "Fails" means any exception out of generate() -
-    # a raised error (connection refused, HTTP 4xx/5xx) or a timeout past
-    # that backend's own configured timeout (OLLAMA_TIMEOUT_SECONDS is also
-    # the original failover trigger threshold from Phase 0).
-    backend_chain = [
-        ("ollama", ollama_backends[routed_model]),
-        ("gemini", gemini_backend),
-        ("groq", groq_backend),
-    ]
-
-    served_by = None
-    model_used = None
-    response_text = None
-    load_duration_ms = None
-    eval_count = None
-    eval_duration_ms = None
-    failures = []
-
-    for tier_name, backend in backend_chain:
+    # Not in the cache - but maybe a near-identical prompt is already being
+    # answered by another request. If so, wait for that answer instead of
+    # calling a backend again (single-flight; see _inflight above).
+    shared = None
+    while (leader := _find_inflight(query_embedding)) is not None:
+        # shield: if THIS client goes away, don't cancel the shared Future
+        # other requests are waiting on. If the leader failed, its error
+        # (e.g. the all-backends-failed 502) is raised here too, so
+        # followers never hang.
         try:
-            backend_response = await backend.generate(req.prompt)
-        except Exception as exc:
-            failures.append(f"{tier_name} ({type(exc).__name__})")
-            print(f"[{request_id}] {tier_name} backend failed: {type(exc).__name__}: {exc}")
-            continue
-
-        served_by = tier_name
-        model_used = backend_response.model_name
-        response_text = backend_response.text
-        load_duration_ms = backend_response.load_duration_ms
-        eval_count = backend_response.eval_count
-        eval_duration_ms = backend_response.eval_duration_ms
-        break
-
-    if served_by is None:
-        # All three backends failed for this request - a clear 502 instead
-        # of an unhandled exception turning into a generic 500. Nothing is
-        # cached or logged to gateway.db in this case, same as a validation
-        # failure above: there's no successful response to record.
-        raise HTTPException(
-            status_code=502,
-            detail=f"All backends failed for this request: {'; '.join(failures)}",
+            shared = await asyncio.shield(leader)
+            break
+        except asyncio.CancelledError:
+            this_task = asyncio.current_task()
+            if not leader.cancelled() or (this_task is not None and getattr(this_task, "cancelling", lambda: 0)()):
+                raise  # this request itself was cancelled - never start a model call for it
+            # The leader was cancelled, not failed. Loop and look again
+            # instead of calling the model directly: the first follower to
+            # wake finds nothing in flight and becomes the new leader
+            # (registering synchronously below), and every other follower
+            # then finds it and waits on it - one replacement call, not N.
+    if shared is not None:
+        latency_ms = (time.perf_counter() - start) * 1000
+        # Logged and returned as a cache hit: no model call was made for
+        # this request, which is exactly what a cache hit means.
+        log_request(
+            req.prompt,
+            "cache",
+            True,
+            latency_ms,
+            request_id=request_id,
+            served_by="cache",
+            failed_over=False,
+        )
+        return ChatResponse(
+            response=shared["response_text"],
+            model_used="cache",
+            cache_hit=True,
+            latency_ms=latency_ms,
+            served_by="cache",
+            failed_over=False,
+            router_mode="heuristic",
+            request_id=request_id,
         )
 
-    # Explicit membership check, not `served_by != "ollama"`: failed_over
-    # means "an actual backend failover occurred", true only for gemini/groq.
-    # served_by can't be "cache" here (that path already returned above),
-    # but spelling it out this way doesn't rely on that being true forever.
-    failed_over = served_by in ("gemini", "groq")
+    future = asyncio.get_running_loop().create_future()
+    _inflight[request_id] = (query_embedding, future)
+    try:
+        result = await _generate_with_failover(req, router, request_id)
+        # add() before resolving the Future and leaving _inflight, with no
+        # await in between: a new request always sees this prompt either
+        # in flight or in the cache, never in neither.
+        cache.add(req.prompt, query_embedding, result["response_text"], result["model_used"])
+        future.set_result(result)
+    except BaseException as exc:
+        if not future.done():
+            if isinstance(exc, asyncio.CancelledError):
+                future.cancel()
+            else:
+                future.set_exception(exc)
+                future.exception()  # mark retrieved: no "never retrieved" warning when nobody was waiting
+        raise
+    finally:
+        _inflight.pop(request_id, None)
 
-    cache.add(req.prompt, query_embedding, response_text, model_used)
+    served_by = result["served_by"]
+    model_used = result["model_used"]
+    response_text = result["response_text"]
+    load_duration_ms = result["load_duration_ms"]
+    eval_count = result["eval_count"]
+    eval_duration_ms = result["eval_duration_ms"]
+    failed_over = result["failed_over"]
+    router_mode_used = result["router_mode"]
+
     # Persist immediately rather than only on clean shutdown (see lifespan()
     # above) - a crash or force-kill doesn't fire ASGI shutdown handlers, and
     # in practice that's exactly when you'd most want the cache not to be
