@@ -247,11 +247,28 @@ GROQ_CHAT_URL = "https://api.groq.com/openai/v1/chat/completions"
 HEALTH_PROBE_PROMPT = "Reply with the word ok."
 
 
+def _health_status(resp: httpx.Response) -> str:
+    if resp.status_code == 200:
+        return "up"
+    if resp.status_code == 429:
+        return "rate_limited"
+    return f"down (HTTP {resp.status_code})"
+
+
+# Deep probes get the tier's own failover timeout, not the 5s shallow one:
+# the question a deep check answers is "would a real failover to this tier
+# succeed right now?", and the reliability study measured gemini-3.5-flash's
+# successful calls at ~28s median - a 5s probe would report "down" for a
+# tier that is actually serving. "timeout" is reported separately from
+# "down (HTTP 404)" so a slow tier is never mistaken for a retired model.
+
+
 async def _check_gemini_health(deep: bool = False) -> str:
     if not GEMINI_API_KEY:
         return "unconfigured"
+    timeout = GEMINI_TIMEOUT_SECONDS if deep else HEALTH_CHECK_TIMEOUT_SECONDS
     try:
-        async with httpx.AsyncClient(timeout=HEALTH_CHECK_TIMEOUT_SECONDS) as client:
+        async with httpx.AsyncClient(timeout=timeout) as client:
             if deep:
                 resp = await client.post(
                     GEMINI_GENERATE_URL,
@@ -262,7 +279,11 @@ async def _check_gemini_health(deep: bool = False) -> str:
                 resp = await client.get(
                     GEMINI_MODELS_URL, headers={"x-goog-api-key": GEMINI_API_KEY}
                 )
-            return "up" if resp.status_code == 200 else "down"
+            if not deep:
+                return "up" if resp.status_code == 200 else "down"
+            return _health_status(resp)
+    except httpx.TimeoutException:
+        return "timeout" if deep else "down"
     except Exception:
         return "down"
 
@@ -270,8 +291,9 @@ async def _check_gemini_health(deep: bool = False) -> str:
 async def _check_groq_health(deep: bool = False) -> str:
     if not GROQ_API_KEY:
         return "unconfigured"
+    timeout = GROQ_TIMEOUT_SECONDS if deep else HEALTH_CHECK_TIMEOUT_SECONDS
     try:
-        async with httpx.AsyncClient(timeout=HEALTH_CHECK_TIMEOUT_SECONDS) as client:
+        async with httpx.AsyncClient(timeout=timeout) as client:
             headers = {"Authorization": f"Bearer {GROQ_API_KEY}"}
             if deep:
                 resp = await client.post(
@@ -284,7 +306,11 @@ async def _check_groq_health(deep: bool = False) -> str:
                 )
             else:
                 resp = await client.get(GROQ_MODELS_URL, headers=headers)
-            return "up" if resp.status_code == 200 else "down"
+            if not deep:
+                return "up" if resp.status_code == 200 else "down"
+            return _health_status(resp)
+    except httpx.TimeoutException:
+        return "timeout" if deep else "down"
     except Exception:
         return "down"
 
@@ -309,7 +335,10 @@ async def health(deep: bool = False) -> dict:
     a retired or misnamed model reports "down" instead of "up" (see the
     comment above _check_gemini_health for the incident that motivated it).
     Ollama stays a /api/tags check either way - a real local generation on
-    CPU can take longer than the 5s health timeout.
+    CPU can take longer than the 5s health timeout. Deep cloud probes use
+    each tier's own failover timeout (up to 60s for Gemini) and report
+    "up", "timeout", "rate_limited" or "down (HTTP <code>)", so a slow or
+    throttled tier isn't confused with a retired model.
     """
     ollama_status, gemini_status, groq_status = await asyncio.gather(
         _check_ollama_health(), _check_gemini_health(deep), _check_groq_health(deep)
