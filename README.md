@@ -86,6 +86,13 @@ venv\Scripts\python test_failover.py
 ```
 Covers a normal Ollama request, a cache hit, Ollama-fails-to-Gemini, and Ollama+Gemini-fail-to-Groq — see "Results & verification" for real output.
 
+**6b. (Optional, needs both API keys; ~10-25 minutes per session, mostly local CPU generation) run one session of the backend reliability study:**
+```bash
+venv\Scripts\python reliability_test.py --session-label sat-morning
+venv\Scripts\python reliability_test.py --report
+```
+Run 5 sessions at different times of day for ~50 calls per candidate. Add `--skip-ollama` to test only the cloud candidates. See "Backend reliability study" under Design decisions.
+
 **7. (Optional) Verify rate limiting:**
 ```bash
 venv\Scripts\python test_rate_limit.py
@@ -140,6 +147,7 @@ Opens at `http://localhost:8501`. Reads `gateway.db` directly — the gateway se
 - [`benchmark.py`](benchmark.py) — standalone load/test script, run manually against the live server (sequential by design)
 - [`load_test.py`](load_test.py) — genuinely concurrent load test (`asyncio.gather`), built to surface race conditions and real throughput/latency under concurrency, not just sequential numbers
 - [`test_failover.py`](test_failover.py) — standalone test script for the full three-tier failover chain
+- [`reliability_test.py`](reliability_test.py) — backend reliability study: ~50 logged calls per candidate model (chosen and rejected), across several sessions, reported with Wilson 95% intervals and per-class failure counts
 - [`test_streaming.py`](test_streaming.py) — real client test for `POST /chat/stream`, timestamping every SSE chunk to confirm tokens actually arrive incrementally
 - [`test_rate_limit.py`](test_rate_limit.py) — standalone test script for the rate limiter (unit-level + endpoint wiring)
 - [`analyze_ollama_stats.py`](analyze_ollama_stats.py) — breaks down Ollama's own load/eval timing per model from `gateway.db`, explicitly excluding (and reporting the count of) any Gemini/Groq failover rows a miss-only query would otherwise mis-attribute as Ollama timing
@@ -203,6 +211,19 @@ The gateway tries three backends in a fixed order, stopping at the first success
 **On API keys:** `GeminiBackend` sends its key via the `x-goog-api-key` header and `GroqBackend` via a `Bearer` token in `Authorization` — never as a URL query parameter for either. httpx exceptions (and anything that logs them) include the request URL in their message; a key-in-URL would leak the secret into ordinary error output the moment a call to that backend ever failed. A header never appears in that message.
 
 **Connection reuse:** each backend instance holds one shared `httpx.AsyncClient` across its whole lifetime (constructed once in `__init__`, closed via `aclose()` in `main.py`'s `lifespan()` on shutdown) rather than opening a brand-new client - and paying for a fresh TCP/TLS handshake - on every single `generate()` call. `self.base_url`/`self.url` are still read fresh per call from the instance, not baked into the client, so `test_failover.py`'s runtime monkeypatching of those attributes to simulate a failure still works exactly as before - verified by re-running it after this change (6/6 checks still pass, including both real induced failovers).
+
+### Backend reliability study (`reliability_test.py`)
+
+The cloud models in the failover chain were first picked from small live smoke tests: `gemini-2.5-flash` went 4/4 while `gemini-3.8-flash` returned 503 on 4 of 6 calls, and `gpt-oss-20b` passed 3/3 test prompts. That was enough to reject a clearly broken candidate, but not to say how reliable the survivors are. A Wilson 95% interval on 4/4 successes is 51%-100%, so "4 for 4" alone can't separate a 99%-reliable model from a coin flip. [`reliability_test.py`](reliability_test.py) re-checks those picks with a larger, logged sample. It was added after the original choice, and it tests the rejected alternatives too, so the result can confirm the choice or overturn it.
+
+**Method:**
+- Six candidates: both local Qwen models, `gemini-2.5-flash` (chosen) vs `gemini-3.8-flash`, and `openai/gpt-oss-20b` (chosen) vs `openai/gpt-oss-120b`. Calls go through `backends.py`'s real `Backend` classes with the same timeouts as `main.py` (120s / 60s / 30s), so a "failure" here is exactly a call that would have failed over.
+- Candidates are interleaved round-robin, so a provider's bad few minutes hits every candidate rather than whichever one happened to be running.
+- One run is one session (default 10 calls per candidate). The protocol is 5 sessions at different times of day and on different days, for ~50 calls per candidate, because outages and rate limiting are bursty and time-dependent.
+- Every call is appended to `runs/reliability.db` as it happens, so a killed session keeps what it already did. Failures are classified as timeout, connect_error, http_429, http_5xx, http_4xx, bad_response or other. A 429 (our own free-tier quota) and a 503 (the provider is overloaded) mean different things for a failover tier.
+- `--report` prints each candidate's success rate with a Wilson 95% interval and p50/p95 latency of successful calls.
+
+**Results:** not run yet. This section will be replaced with the real `--report` output once the 5 sessions are done, whichever way the comparison goes.
 
 ## Results & verification
 
