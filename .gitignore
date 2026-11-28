@@ -21,3 +21,6 @@ three_runs_orchestrator.log
 # Not meaningful as committed evidence, just local runtime state.
 cache_state.npz
 cache_state.json
+
+# reliability_test.py session lock - transient, held only while a session runs
+runs/reliability.lock

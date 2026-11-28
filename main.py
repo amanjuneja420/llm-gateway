@@ -85,6 +85,14 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 
 from backends import GeminiBackend, GroqBackend, OllamaBackend
+from config import (
+    GEMINI_MODEL,
+    GEMINI_TIMEOUT_SECONDS,
+    GROQ_MODEL,
+    GROQ_TIMEOUT_SECONDS,
+    OLLAMA_TIMEOUT_SECONDS,
+    OLLAMA_URL,
+)
 from rate_limiter import RateLimiter
 from cache import SemanticCache
 from db import init_db, log_request
@@ -92,60 +100,18 @@ from router import route
 
 load_dotenv()  # reads .env in the project root, if present; no-op otherwise
 
-OLLAMA_URL = "http://localhost:11434/api/generate"
 # Lightweight reachability check for /health - lists local models instead of
 # running a real generation, so it doesn't cost CPU time or tie up a model.
 OLLAMA_TAGS_URL = "http://localhost:11434/api/tags"
-# Also the failover trigger threshold: any Ollama call that runs past this
-# many seconds (or raises any other exception) counts as a failure and gets
-# retried against Gemini - see chat() below.
-OLLAMA_TIMEOUT_SECONDS = 120.0
 
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY")
-# Model selection history, in order:
-#   1. gemini-1.5-flash (originally planned) - deprecated, 404s on the live
-#      API. Confirmed by querying https://generativelanguage.googleapis.com
-#      /v1beta/models for this key and finding it absent from the list.
-#   2. gemini-3.1-flash (considered next, on the assumption a newer point
-#      release would exist) - does NOT exist on the live API either.
-#      Confirmed the same way: absent from /v1beta/models. Only
-#      gemini-3.1-flash-lite/-lite-preview/-image/-image-preview/-tts-preview
-#      exist under the 3.1 line, not a plain gemini-3.1-flash.
-#   3. gemini-3.8-flash (newest flash model actually in the list) - exists,
-#      but unreliable in real testing: 4 of 6 real generateContent calls
-#      across two separate testing sessions returned 503 Service
-#      Unavailable (likely an overloaded/rate-limited preview-tier model).
-#   4. gemini-2.5-flash (chosen) - 4 of 4 real generateContent calls
-#      succeeded across the same testing sessions. This is the failover
-#      backend for when the local model has already failed, so a model
-#      that reliably answers beats a newer one that occasionally doesn't -
-#      picked on that basis, not because it's the newest available.
-GEMINI_MODEL = "gemini-2.5-flash"
-# Same models-list endpoint used to pick GEMINI_MODEL above, reused here as
+# Same models-list endpoint used to pick GEMINI_MODEL (config.py), reused here as
 # the cheap reachability check for /health (lists models instead of
 # generating anything).
 GEMINI_MODELS_URL = "https://generativelanguage.googleapis.com/v1beta/models"
-GEMINI_TIMEOUT_SECONDS = 60.0
 
 GROQ_API_KEY = os.environ.get("GROQ_API_KEY")
-# Picked by querying Groq's live /openai/v1/models list for this key rather
-# than assuming a name (same lesson as the Gemini model situation above).
-# The full list returned: meta-llama/llama-prompt-guard-2-86m/-22m (input
-# classifiers, not instruction models), groq/compound and compound-mini
-# (Groq's own agentic/tool-calling wrapper - unpredictable for a plain
-# completions call, since it may invoke tools on its own), canopylabs/
-# orpheus-v1-english and orpheus-arabic-saudi (text-to-speech),
-# whisper-large-v3 and whisper-large-v3-turbo (speech-to-text),
-# qwen/qwen3.6-27b and qwen3.8-27b, allam-2-7b (Arabic-focused),
-# openai/gpt-oss-120b, openai/gpt-oss-20b, and openai/gpt-oss-safeguard-20b.
-# Of the plain instruction-following chat models, gpt-oss-20b is the
-# smallest/fastest (this failover tier only gets used after Ollama AND
-# Gemini have both already failed, so low latency matters) - a real test
-# call returned in ~39ms server-side (via the response's
-# usage.completion_time) and 3/3 test prompts succeeded.
-GROQ_MODEL = "openai/gpt-oss-20b"
-GROQ_TIMEOUT_SECONDS = 30.0
-# Same models-list endpoint used to pick GROQ_MODEL above, reused as the
+# Same models-list endpoint used to pick GROQ_MODEL (config.py), reused as the
 # /health reachability check, consistent with how Ollama/Gemini are checked.
 GROQ_MODELS_URL = "https://api.groq.com/openai/v1/models"
 
@@ -266,34 +232,65 @@ async def _check_ollama_health() -> str:
         return "down"
 
 
-async def _check_gemini_health() -> str:
+# Deep checks: one tiny real generation against the exact model the
+# failover chain uses. The shallow models-list check below can't catch a
+# retired model - reliability_test.py's session 1 found gemini-2.5-flash
+# still listed in /v1beta/models while every generateContent call to it
+# returned 404, so a shallow /health reported "up" for a tier that could
+# not serve a single request. Deep mode costs one small request of quota
+# per tier per call, which is why it's opt-in (?deep=true) rather than the
+# default.
+GEMINI_GENERATE_URL = (
+    f"https://generativelanguage.googleapis.com/v1beta/models/{GEMINI_MODEL}:generateContent"
+)
+GROQ_CHAT_URL = "https://api.groq.com/openai/v1/chat/completions"
+HEALTH_PROBE_PROMPT = "Reply with the word ok."
+
+
+async def _check_gemini_health(deep: bool = False) -> str:
     if not GEMINI_API_KEY:
         return "unconfigured"
     try:
         async with httpx.AsyncClient(timeout=HEALTH_CHECK_TIMEOUT_SECONDS) as client:
-            resp = await client.get(
-                GEMINI_MODELS_URL, headers={"x-goog-api-key": GEMINI_API_KEY}
-            )
+            if deep:
+                resp = await client.post(
+                    GEMINI_GENERATE_URL,
+                    headers={"x-goog-api-key": GEMINI_API_KEY},
+                    json={"contents": [{"parts": [{"text": HEALTH_PROBE_PROMPT}]}]},
+                )
+            else:
+                resp = await client.get(
+                    GEMINI_MODELS_URL, headers={"x-goog-api-key": GEMINI_API_KEY}
+                )
             return "up" if resp.status_code == 200 else "down"
     except Exception:
         return "down"
 
 
-async def _check_groq_health() -> str:
+async def _check_groq_health(deep: bool = False) -> str:
     if not GROQ_API_KEY:
         return "unconfigured"
     try:
         async with httpx.AsyncClient(timeout=HEALTH_CHECK_TIMEOUT_SECONDS) as client:
-            resp = await client.get(
-                GROQ_MODELS_URL, headers={"Authorization": f"Bearer {GROQ_API_KEY}"}
-            )
+            headers = {"Authorization": f"Bearer {GROQ_API_KEY}"}
+            if deep:
+                resp = await client.post(
+                    GROQ_CHAT_URL,
+                    headers=headers,
+                    json={
+                        "model": GROQ_MODEL,
+                        "messages": [{"role": "user", "content": HEALTH_PROBE_PROMPT}],
+                    },
+                )
+            else:
+                resp = await client.get(GROQ_MODELS_URL, headers=headers)
             return "up" if resp.status_code == 200 else "down"
     except Exception:
         return "down"
 
 
 @app.get("/health")
-async def health() -> dict:
+async def health(deep: bool = False) -> dict:
     """
     Lightweight reachability check for all three backends - lists models
     rather than generating anything, so it's fast and doesn't cost
@@ -305,12 +302,21 @@ async def health() -> dict:
     a sequential worst case (all three actually timing out) took up to 15s
     for one /health call; concurrently, the same worst case takes ~5s -
     however long the single slowest check takes, not the sum of all three.
+
+    Default (shallow) = liveness: can we reach each service at all. With
+    ?deep=true = readiness for the cloud tiers: one tiny real generation
+    against the exact GEMINI_MODEL / GROQ_MODEL the failover chain uses, so
+    a retired or misnamed model reports "down" instead of "up" (see the
+    comment above _check_gemini_health for the incident that motivated it).
+    Ollama stays a /api/tags check either way - a real local generation on
+    CPU can take longer than the 5s health timeout.
     """
     ollama_status, gemini_status, groq_status = await asyncio.gather(
-        _check_ollama_health(), _check_gemini_health(), _check_groq_health()
+        _check_ollama_health(), _check_gemini_health(deep), _check_groq_health(deep)
     )
     return {
         "gateway": "up",
+        "mode": "deep" if deep else "shallow",
         "ollama": ollama_status,
         "gemini": gemini_status,
         "groq": groq_status,

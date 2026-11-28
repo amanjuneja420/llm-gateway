@@ -72,7 +72,7 @@ Edit `.env` and put real `GEMINI_API_KEY` / `GROQ_API_KEY` values in place of th
 ```bash
 venv\Scripts\python -m uvicorn main:app --port 8000
 ```
-First startup takes ~20–25 seconds while the embedding model loads into memory (and, if a cache was previously saved, while it's reloaded from disk). Leave this running in its own terminal. `curl http://localhost:8000/health` is a quick way to confirm all three backends are reachable.
+First startup takes ~20–25 seconds while the embedding model loads into memory (and, if a cache was previously saved, while it's reloaded from disk). Leave this running in its own terminal. `curl http://localhost:8000/health` is a quick way to confirm all three backends are reachable. `curl "http://localhost:8000/health?deep=true"` also sends one tiny real generation to each cloud model, which catches a retired model that is still listed.
 
 **5. In a second terminal, run the benchmark:**
 ```bash
@@ -85,6 +85,13 @@ This fires 30 prompts at the running server and prints a summary: cache hit rate
 venv\Scripts\python test_failover.py
 ```
 Covers a normal Ollama request, a cache hit, Ollama-fails-to-Gemini, and Ollama+Gemini-fail-to-Groq — see "Results & verification" for real output.
+
+**6b. (Optional, needs both API keys; ~10-25 minutes per session, mostly local CPU generation) run one session of the backend reliability study:**
+```bash
+venv\Scripts\python reliability_test.py --session-label sat-morning
+venv\Scripts\python reliability_test.py --report
+```
+Run 5 sessions at different times of day for ~50 calls per candidate. Add `--skip-ollama` to test only the cloud candidates. See "Backend reliability study" under Design decisions.
 
 **7. (Optional) Verify rate limiting:**
 ```bash
@@ -132,6 +139,7 @@ Opens at `http://localhost:8501`. Reads `gateway.db` directly — the gateway se
 ## Project structure
 
 - [`main.py`](main.py) — the FastAPI app: `POST /chat`, `POST /chat/stream`, `GET /health`, request validation, request-ID tracing, rate limiting, and the failover chain, all wired together
+- [`config.py`](config.py) — which model each failover tier calls and its timeout, shared by `main.py` and `reliability_test.py` so the study always measures what the gateway runs
 - [`backends.py`](backends.py) — the `Backend` interface (`generate(prompt) -> BackendResponse`) and its three implementations: `OllamaBackend`, `GeminiBackend`, `GroqBackend`
 - [`rate_limiter.py`](rate_limiter.py) — the token-bucket rate limiter, one bucket per client key
 - [`router.py`](router.py) — the heuristic model router (no I/O, pure function)
@@ -140,6 +148,7 @@ Opens at `http://localhost:8501`. Reads `gateway.db` directly — the gateway se
 - [`benchmark.py`](benchmark.py) — standalone load/test script, run manually against the live server (sequential by design)
 - [`load_test.py`](load_test.py) — genuinely concurrent load test (`asyncio.gather`), built to surface race conditions and real throughput/latency under concurrency, not just sequential numbers
 - [`test_failover.py`](test_failover.py) — standalone test script for the full three-tier failover chain
+- [`reliability_test.py`](reliability_test.py) — backend reliability study: ~50 logged calls per candidate model (chosen and rejected), across several sessions, reported with Wilson 95% intervals and per-class failure counts
 - [`test_streaming.py`](test_streaming.py) — real client test for `POST /chat/stream`, timestamping every SSE chunk to confirm tokens actually arrive incrementally
 - [`test_rate_limit.py`](test_rate_limit.py) — standalone test script for the rate limiter (unit-level + endpoint wiring)
 - [`analyze_ollama_stats.py`](analyze_ollama_stats.py) — breaks down Ollama's own load/eval timing per model from `gateway.db`, explicitly excluding (and reporting the count of) any Gemini/Groq failover rows a miss-only query would otherwise mis-attribute as Ollama timing
@@ -203,6 +212,46 @@ The gateway tries three backends in a fixed order, stopping at the first success
 **On API keys:** `GeminiBackend` sends its key via the `x-goog-api-key` header and `GroqBackend` via a `Bearer` token in `Authorization` — never as a URL query parameter for either. httpx exceptions (and anything that logs them) include the request URL in their message; a key-in-URL would leak the secret into ordinary error output the moment a call to that backend ever failed. A header never appears in that message.
 
 **Connection reuse:** each backend instance holds one shared `httpx.AsyncClient` across its whole lifetime (constructed once in `__init__`, closed via `aclose()` in `main.py`'s `lifespan()` on shutdown) rather than opening a brand-new client - and paying for a fresh TCP/TLS handshake - on every single `generate()` call. `self.base_url`/`self.url` are still read fresh per call from the instance, not baked into the client, so `test_failover.py`'s runtime monkeypatching of those attributes to simulate a failure still works exactly as before - verified by re-running it after this change (6/6 checks still pass, including both real induced failovers).
+
+### Backend reliability study (`reliability_test.py`)
+
+The cloud models in the failover chain were first picked from small live smoke tests: `gemini-2.5-flash` went 4/4 while `gemini-3.8-flash` returned 503 on 4 of 6 calls, and `gpt-oss-20b` passed 3/3 test prompts. That was enough to reject a clearly broken candidate, but not to say how reliable the survivors are. A Wilson 95% interval on 4/4 successes is 51%-100%, so "4 for 4" alone can't separate a 99%-reliable model from a coin flip. [`reliability_test.py`](reliability_test.py) re-checks those picks with a larger, logged sample. It was added after the original choice, and it tests the rejected alternatives too, so the result can confirm the choice or overturn it.
+
+**Method:**
+- Candidates: both local Qwen models; the live text Gemini Flash models (`gemini-3.5-flash`, `3.6-flash`, `3.7-flash`, `3.8-flash` and the moving alias `gemini-flash-latest`); and `openai/gpt-oss-20b` (chosen) vs `openai/gpt-oss-120b`. Session 1 also included `gemini-2.5-flash`, which was then the chosen model; see the finding below. Calls go through `backends.py`'s real `Backend` classes, and the models and timeouts (120s / 60s / 30s) come from [`config.py`](config.py), the same module `main.py` uses. A "failure" here is exactly a call that would have failed over, and whatever model the gateway is configured with is always measured.
+- Candidates are interleaved in rounds with the order shuffled each round, so a provider's bad few minutes hits every candidate rather than whichever one happened to be running, and no candidate always goes first.
+- One run is one session (default 10 calls per candidate). The protocol is 5 sessions at different times of day and on different days, for ~50 calls per candidate, because outages and rate limiting are bursty and time-dependent.
+- Every call is written to `runs/reliability.db` as `pending` before it is sent and updated with its outcome after. A session killed mid-call keeps everything it did, and the cut-off attempt stays on record as `pending`/`interrupted`, excluded from success rates and counted separately in the report. Failures are classified as timeout, connect_error, http_429, http_5xx, http_4xx, bad_response or other. A 429 (our own free-tier quota) and a 503 (the provider is overloaded) mean different things for a failover tier.
+- `--report` prints each candidate's success rate with a Wilson 95% interval, the worst and best session's success rate, and p50/p95 latency of successful calls. Wilson assumes independent calls, and outages are bursty, so a wide per-session range means the pooled interval is too optimistic. Only one session can run at a time: an OS file lock on `runs/reliability.lock` stops a second one, because overlapping sessions would share a free-tier quota and log our own 429s as provider failures.
+
+**Finding from session 1 (2026-11-28): the Gemini failover tier was silently dead.** `gemini-2.5-flash`, which `main.py` used as `GEMINI_MODEL`, failed all 10 calls with HTTP 404. Google's error body: "This model models/gemini-2.5-flash is no longer available to new users. Please update your code to use models/gemini-3.8-flash". The API key was valid. The model was still listed in `GET /v1beta/models`, so `GET /health` kept reporting Gemini as `"up"` while every real failover to it failed and fell through to Groq. In the same session Groq and both Qwen models went 10/10, and `gemini-3.8-flash` went 0/10 (7 of 503, 3 timeouts).
+
+Two changes came out of it:
+- `GET /health?deep=true` now sends one tiny real generation to the exact Gemini and Groq models the chain uses, so a retired or misnamed model shows as `"down"`. Plain `/health` is unchanged (reachability only). Deep mode costs one small request of quota per tier, so it is opt-in.
+- `gemini-2.5-flash` was dropped from the study, and its replacement is being chosen from the live Flash models above by the remaining sessions. `GEMINI_MODEL` will be switched to the measured winner, not to the model Google's error message suggests, because that model just went 0/10.
+
+**Interim results after sessions 1-2 (both 2026-11-28, Saturday evening; 220 calls):**
+
+| Tier | Model | Success | 95% CI (Wilson) | p50 | p95 | Failures |
+|---|---|---|---|---|---|---|
+| ollama | qwen2.5:1.5b | 20/20 | 83.9-100% | 1.1 s | 4.1 s | - |
+| ollama | qwen2.5:3b | 20/20 | 83.9-100% | 2.9 s | 9.9 s | - |
+| gemini | gemini-2.5-flash (was GEMINI_MODEL) | 0/20 | 0-16.1% | - | - | 404 x20 (retired) |
+| gemini | gemini-3.5-flash | 4/10 | 16.8-68.7% | 27.7 s | 38.3 s | 503 x2, timeout x4 |
+| gemini | gemini-3.6-flash | 4/10 | 16.8-68.7% | 28.5 s | 43.4 s | timeout x6 |
+| gemini | gemini-3.7-flash | 0/10 | 0-27.8% | - | - | 429 x5, 503 x3, timeout x2 |
+| gemini | gemini-3.8-flash | 0/20 | 0-16.1% | - | - | 429 x6, 503 x8, timeout x6 |
+| gemini | gemini-flash-latest | 0/10 | 0-27.8% | - | - | 429 x6, 503 x2, timeout x2 |
+| groq | openai/gpt-oss-20b (GROQ_MODEL) | 20/20 | 83.9-100% | 0.65 s | 0.85 s | - |
+| groq | openai/gpt-oss-120b | 20/20 | 83.9-100% | 0.67 s | 0.88 s | - |
+
+What this shows, and what it doesn't:
+- `GEMINI_MODEL` is now `gemini-3.5-flash`, provisionally. It tied 3.6-flash on success and had the shorter tail. It will be re-checked against the remaining sessions.
+- On this free-tier key the Gemini tier is weak whichever model is picked: at best 4/10, and ~28 s per successful call against a 60 s timeout. In practice Groq (40/40, ~0.65 s) is what makes failover reliable.
+- Caveat: all six Gemini candidates share one free-tier key, so some of the 429s may be our own per-project quota rather than provider unreliability. The 503s and timeouts are the provider's. Both sessions are from one Saturday evening, so the remaining sessions (night and morning) test whether this was peak-time load.
+- A data-driven follow-up, not made here: put Groq before Gemini in the chain. On these numbers that would cut worst-case failover latency from ~60 s to under 1 s.
+
+The full table across all sessions replaces this one once they're done.
 
 ## Results & verification
 
