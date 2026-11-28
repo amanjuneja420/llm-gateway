@@ -247,21 +247,115 @@ GROQ_CHAT_URL = "https://api.groq.com/openai/v1/chat/completions"
 HEALTH_PROBE_PROMPT = "Reply with the word ok."
 
 
+# Each extractor mirrors the parse in the matching backends.py generate(),
+# so "up" means the response is one the failover code can actually use - a
+# 200 with no candidates (e.g. a safety block) or an empty choices list
+# would make GeminiBackend/GroqBackend raise, and failover would skip the
+# tier, so deep health must not call it "up" either.
+def _gemini_text(data: dict) -> str:
+    return data["candidates"][0]["content"]["parts"][0]["text"]
+
+
+def _groq_text(data: dict) -> str:
+    return data["choices"][0]["message"]["content"]
+
+
+def _health_status(resp: httpx.Response, extract) -> str:
+    if resp.status_code == 429:
+        return "rate_limited"
+    if resp.status_code != 200:
+        return f"down (HTTP {resp.status_code})"
+    try:
+        text = extract(resp.json())
+    except (KeyError, IndexError, TypeError, ValueError):
+        return "down (unusable response)"
+    if not isinstance(text, str):
+        return "down (unusable response)"
+    return "up"
+
+
+# Deep probes get the tier's own failover timeout, not the 5s shallow one:
+# the question a deep check answers is "would a real failover to this tier
+# succeed right now?", and the reliability study measured gemini-3.5-flash's
+# successful calls at ~28s median - a 5s probe would report "down" for a
+# tier that is actually serving. "timeout" is reported separately from
+# "down (HTTP 404)" so a slow tier is never mistaken for a retired model.
+#
+# Because a deep probe can now run for up to 60s and spends real quota, two
+# guards stop a fast-polling monitor from stacking billable generations
+# (which would also eat the quota real failover requests need):
+#   - single-flight: concurrent deep /health calls share one in-flight probe
+#     per tier (same asyncio.Future idea as the fix for the cache race);
+#   - a short result cache: a finished probe is reused for
+#     DEEP_PROBE_CACHE_SECONDS, so at most one generation per tier per window.
+DEEP_PROBE_CACHE_SECONDS = 30.0
+_deep_probe_results: dict[str, tuple[float, str]] = {}
+_deep_probe_inflight: dict[str, asyncio.Task] = {}
+
+
+async def _coalesced_deep_probe(tier: str, probe) -> str:
+    cached = _deep_probe_results.get(tier)
+    if cached and time.monotonic() - cached[0] < DEEP_PROBE_CACHE_SECONDS:
+        return cached[1]
+    task = _deep_probe_inflight.get(tier)
+    if task is None:
+        task = asyncio.create_task(probe())
+        _deep_probe_inflight[tier] = task
+
+        def _done(t: asyncio.Task) -> None:
+            _deep_probe_inflight.pop(tier, None)
+            if not t.cancelled() and t.exception() is None:
+                _deep_probe_results[tier] = (time.monotonic(), t.result())
+
+        task.add_done_callback(_done)
+    # shield: one caller disconnecting must not cancel the probe the
+    # other waiting callers share.
+    return await asyncio.shield(task)
+
+
+async def _probe_gemini_deep() -> str:
+    try:
+        async with httpx.AsyncClient(timeout=GEMINI_TIMEOUT_SECONDS) as client:
+            resp = await client.post(
+                GEMINI_GENERATE_URL,
+                headers={"x-goog-api-key": GEMINI_API_KEY},
+                json={"contents": [{"parts": [{"text": HEALTH_PROBE_PROMPT}]}]},
+            )
+        return _health_status(resp, _gemini_text)
+    except httpx.TimeoutException:
+        return "timeout"
+    except Exception:
+        return "down"
+
+
+async def _probe_groq_deep() -> str:
+    try:
+        async with httpx.AsyncClient(timeout=GROQ_TIMEOUT_SECONDS) as client:
+            resp = await client.post(
+                GROQ_CHAT_URL,
+                headers={"Authorization": f"Bearer {GROQ_API_KEY}"},
+                json={
+                    "model": GROQ_MODEL,
+                    "messages": [{"role": "user", "content": HEALTH_PROBE_PROMPT}],
+                },
+            )
+        return _health_status(resp, _groq_text)
+    except httpx.TimeoutException:
+        return "timeout"
+    except Exception:
+        return "down"
+
+
 async def _check_gemini_health(deep: bool = False) -> str:
     if not GEMINI_API_KEY:
         return "unconfigured"
+    if deep:
+        return await _coalesced_deep_probe("gemini", _probe_gemini_deep)
     try:
         async with httpx.AsyncClient(timeout=HEALTH_CHECK_TIMEOUT_SECONDS) as client:
-            if deep:
-                resp = await client.post(
-                    GEMINI_GENERATE_URL,
-                    headers={"x-goog-api-key": GEMINI_API_KEY},
-                    json={"contents": [{"parts": [{"text": HEALTH_PROBE_PROMPT}]}]},
-                )
-            else:
-                resp = await client.get(
-                    GEMINI_MODELS_URL, headers={"x-goog-api-key": GEMINI_API_KEY}
-                )
+            resp = await client.get(
+                GEMINI_MODELS_URL, headers={"x-goog-api-key": GEMINI_API_KEY}
+            )
             return "up" if resp.status_code == 200 else "down"
     except Exception:
         return "down"
@@ -270,20 +364,13 @@ async def _check_gemini_health(deep: bool = False) -> str:
 async def _check_groq_health(deep: bool = False) -> str:
     if not GROQ_API_KEY:
         return "unconfigured"
+    if deep:
+        return await _coalesced_deep_probe("groq", _probe_groq_deep)
     try:
         async with httpx.AsyncClient(timeout=HEALTH_CHECK_TIMEOUT_SECONDS) as client:
-            headers = {"Authorization": f"Bearer {GROQ_API_KEY}"}
-            if deep:
-                resp = await client.post(
-                    GROQ_CHAT_URL,
-                    headers=headers,
-                    json={
-                        "model": GROQ_MODEL,
-                        "messages": [{"role": "user", "content": HEALTH_PROBE_PROMPT}],
-                    },
-                )
-            else:
-                resp = await client.get(GROQ_MODELS_URL, headers=headers)
+            resp = await client.get(
+                GROQ_MODELS_URL, headers={"Authorization": f"Bearer {GROQ_API_KEY}"}
+            )
             return "up" if resp.status_code == 200 else "down"
     except Exception:
         return "down"
@@ -309,7 +396,12 @@ async def health(deep: bool = False) -> dict:
     a retired or misnamed model reports "down" instead of "up" (see the
     comment above _check_gemini_health for the incident that motivated it).
     Ollama stays a /api/tags check either way - a real local generation on
-    CPU can take longer than the 5s health timeout.
+    CPU can take longer than the 5s health timeout. Deep cloud probes use
+    each tier's own failover timeout (up to 60s for Gemini) and report
+    "up", "timeout", "rate_limited", "down (HTTP <code>)" or
+    "down (unusable response)", so a slow or throttled tier isn't confused
+    with a retired model. Deep results are single-flighted and cached for
+    DEEP_PROBE_CACHE_SECONDS per tier, so polling can't stack generations.
     """
     ollama_status, gemini_status, groq_status = await asyncio.gather(
         _check_ollama_health(), _check_gemini_health(deep), _check_groq_health(deep)
