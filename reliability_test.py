@@ -402,35 +402,50 @@ def percentile(values: list[float], q: float) -> float:
     return statistics.quantiles(values, n=100, method="inclusive")[int(q) - 1]
 
 
-def report(path: str = RESULTS_DB_PATH) -> None:
+def _is_current_pick(tier: str, model: str) -> bool:
+    # "chosen" in the table means "what config.py uses now". The per-row
+    # chosen flag records what config said at the time of each call, which
+    # changes when GEMINI_MODEL is switched - grouping by it split one
+    # model across two rows (gemini-3.5-flash did exactly that).
+    if tier == "gemini":
+        return model == GEMINI_MODEL
+    if tier == "groq":
+        return model == GROQ_MODEL
+    return True  # both local Ollama models are used (the router picks one)
+
+
+def report(path: str = RESULTS_DB_PATH, exclude_sessions: tuple[str, ...] = ()) -> None:
     if not os.path.exists(path):
         print(f"No results yet at {path} - run a session first.")
         return
     conn = sqlite3.connect(path)
     try:
         rows = conn.execute(
-            "SELECT tier, model, chosen, success, error_class, latency_ms, run_id FROM calls"
+            "SELECT tier, model, session_label, success, error_class, latency_ms, run_id FROM calls"
             " WHERE error_class IS NULL OR error_class NOT IN (?, ?)",
             (PENDING, INTERRUPTED),
         ).fetchall()
+        rows = [r for r in rows if r[2] not in exclude_sessions]
         cut_off = conn.execute(
             "SELECT COUNT(*) FROM calls WHERE error_class IN (?, ?)", (PENDING, INTERRUPTED)
         ).fetchone()[0]
     finally:
         conn.close()
 
-    by_model: dict[tuple[str, str, int], list[tuple]] = {}
-    for tier, model, chosen, success, error_class, latency_ms, run_id in rows:
-        by_model.setdefault((tier, model, chosen), []).append((success, error_class, latency_ms, run_id))
+    by_model: dict[tuple[str, str], list[tuple]] = {}
+    for tier, model, _label, success, error_class, latency_ms, run_id in rows:
+        by_model.setdefault((tier, model), []).append((success, error_class, latency_ms, run_id))
 
     width = 128
     print("=" * width)
-    print("BACKEND RELIABILITY (all sessions in runs/reliability.db)")
+    scope = f"excluding session(s): {', '.join(exclude_sessions)}" if exclude_sessions else "all sessions"
+    print(f"BACKEND RELIABILITY ({scope} in runs/reliability.db)")
     print("=" * width)
-    print(f"{'tier':<7} {'model':<22} {'chosen':<7} {'n':>4} {'sessions':>8} {'success':>8} "
+    print(f"{'tier':<7} {'model':<22} {'in use':<7} {'n':>4} {'sessions':>8} {'success':>8} "
           f"{'95% CI (Wilson)':>17} {'per-session':>15} {'p50 ms':>9} {'p95 ms':>9}  failures")
     print("-" * width)
-    for (tier, model, chosen), calls in sorted(by_model.items()):
+    for (tier, model), calls in sorted(by_model.items()):
+        chosen = _is_current_pick(tier, model)
         n = len(calls)
         successes = sum(c[0] for c in calls)
         low, high = wilson_interval(successes, n)
@@ -466,10 +481,13 @@ def main() -> None:
     parser.add_argument("--skip-ollama", action="store_true",
                         help="cloud candidates only (Ollama calls on CPU are the slow part of a session)")
     parser.add_argument("--report", action="store_true", help="print the summary table and exit")
+    parser.add_argument("--exclude-session", action="append", default=[], metavar="LABEL",
+                        help="leave a session out of --report (repeatable), e.g. one that only "
+                             "measured our own exhausted quota")
     args = parser.parse_args()
 
     if args.report:
-        report()
+        report(exclude_sessions=tuple(args.exclude_session))
         return
     if not args.session_label:
         parser.error("--session-label is required for a run (or pass --report)")
