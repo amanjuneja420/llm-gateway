@@ -222,7 +222,7 @@ The cloud models in the failover chain were first picked from small live smoke t
 - Candidates are interleaved in rounds with the order shuffled each round, so a provider's bad few minutes hits every candidate rather than whichever one happened to be running, and no candidate always goes first.
 - One run is one session (default 10 calls per candidate). The protocol is 5 sessions at different times of day and on different days, for ~50 calls per candidate, because outages and rate limiting are bursty and time-dependent.
 - Every call is written to `runs/reliability.db` as `pending` before it is sent and updated with its outcome after. A session killed mid-call keeps everything it did, and the cut-off attempt stays on record as `pending`/`interrupted`, excluded from success rates and counted separately in the report. Failures are classified as timeout, connect_error, http_429, http_5xx, http_4xx, bad_response or other. A 429 (our own free-tier quota) and a 503 (the provider is overloaded) mean different things for a failover tier.
-- `--report` prints each candidate's success rate with a Wilson 95% interval, the worst and best session's success rate, and p50/p95 latency of successful calls. Wilson assumes independent calls, and outages are bursty, so a wide per-session range means the pooled interval is too optimistic. Only one session can run at a time: an OS file lock on `runs/reliability.lock` stops a second one, because overlapping sessions would share a free-tier quota and log our own 429s as provider failures.
+- `--report` prints one row per model ("in use" = what `config.py` uses now), and `--exclude-session LABEL` leaves out a session that only measured our own exhausted quota. It prints each candidate's success rate with a Wilson 95% interval, the worst and best session's success rate, and p50/p95 latency of successful calls. Wilson assumes independent calls, and outages are bursty, so a wide per-session range means the pooled interval is too optimistic. Only one session can run at a time: an OS file lock on `runs/reliability.lock` stops a second one, because overlapping sessions would share a free-tier quota and log our own 429s as provider failures.
 
 **Finding from session 1 (2026-11-28): the Gemini failover tier was silently dead.** `gemini-2.5-flash`, which `main.py` used as `GEMINI_MODEL`, failed all 10 calls with HTTP 404. Google's error body: "This model models/gemini-2.5-flash is no longer available to new users. Please update your code to use models/gemini-3.8-flash". The API key was valid. The model was still listed in `GET /v1beta/models`, so `GET /health` kept reporting Gemini as `"up"` while every real failover to it failed and fell through to Groq. In the same session Groq and both Qwen models went 10/10, and `gemini-3.8-flash` went 0/10 (7 of 503, 3 timeouts).
 
@@ -230,28 +230,38 @@ Two changes came out of it:
 - `GET /health?deep=true` now sends one tiny real generation to the exact Gemini and Groq models the chain uses, so a retired or misnamed model shows as `"down (HTTP 404)"`. Deep probes use each tier's own failover timeout (60 s for Gemini), not the 5 s shallow one, and report `timeout` and `rate_limited` separately. The first version used 5 s and reported the working-but-slow `gemini-3.5-flash` (~28 s per call) as down. Plain `/health` is unchanged (reachability only). A 200 only counts as `up` if the body parses the same way the backend's own parser reads it, so a safety block or empty `choices` shows as `"down (unusable response)"`. Deep mode costs one small request of quota per tier, so it is opt-in, and probes are single-flighted and cached for 30 s per tier so a fast-polling monitor can't stack billable generations.
 - `gemini-2.5-flash` was dropped from the study, and its replacement is being chosen from the live Flash models above by the remaining sessions. `GEMINI_MODEL` will be switched to the measured winner, not to the model Google's error message suggests, because that model just went 0/10.
 
-**Interim results after sessions 1-2 (both 2026-11-28, Saturday evening; 220 calls):**
+**Results, all 4 sessions (2026-11-28/29; 400 calls; `python reliability_test.py --report`):**
 
-| Tier | Model | Success | 95% CI (Wilson) | p50 | p95 | Failures |
-|---|---|---|---|---|---|---|
-| ollama | qwen2.5:1.5b | 20/20 | 83.9-100% | 1.1 s | 4.1 s | - |
-| ollama | qwen2.5:3b | 20/20 | 83.9-100% | 2.9 s | 9.9 s | - |
-| gemini | gemini-2.5-flash (was GEMINI_MODEL) | 0/20 | 0-16.1% | - | - | 404 x20 (retired) |
-| gemini | gemini-3.5-flash | 4/10 | 16.8-68.7% | 27.7 s | 38.3 s | 503 x2, timeout x4 |
-| gemini | gemini-3.6-flash | 4/10 | 16.8-68.7% | 28.5 s | 43.4 s | timeout x6 |
-| gemini | gemini-3.7-flash | 0/10 | 0-27.8% | - | - | 429 x5, 503 x3, timeout x2 |
-| gemini | gemini-3.8-flash | 0/20 | 0-16.1% | - | - | 429 x6, 503 x8, timeout x6 |
-| gemini | gemini-flash-latest | 0/10 | 0-27.8% | - | - | 429 x6, 503 x2, timeout x2 |
-| groq | openai/gpt-oss-20b (GROQ_MODEL) | 20/20 | 83.9-100% | 0.65 s | 0.85 s | - |
-| groq | openai/gpt-oss-120b | 20/20 | 83.9-100% | 0.67 s | 0.88 s | - |
+| Session | When (IST) | Notes |
+|---|---|---|
+| 1 | Sat 28 Nov, evening | Found `gemini-2.5-flash` retired (404). Only 2.5 and 3.8 tested on the Gemini side. |
+| 2 | Sat 28 Nov, ~19:35 | All five live Flash candidates tested. |
+| 3 | Sat 28 Nov, 22:31 | **Quota-exhausted:** 47 of 50 Gemini calls were 429s, because sessions 1-2, tests and health probes that day had used up the shared free-tier key's daily quota. Measures our own quota, not provider reliability. |
+| 4 | Sun 29 Nov, 14:12 | Placed just after the daily quota reset (midnight Pacific = 13:30 IST). Nothing called Gemini beforehand. |
+
+| Tier | Model | In use | Success | 95% CI (Wilson) | Per-session | p50 | p95 | Failures |
+|---|---|---|---|---|---|---|---|---|
+| ollama | qwen2.5:1.5b | yes | 40/40 | 91.2-100% | 100-100% | 1.2 s | 4.9 s | - |
+| ollama | qwen2.5:3b | yes | 40/40 | 91.2-100% | 100-100% | 2.6 s | 12.3 s | - |
+| gemini | gemini-2.5-flash (was GEMINI_MODEL) | no | 0/20 | 0-16.1% | 0-0% | - | - | 404 x20 (retired) |
+| gemini | **gemini-3.5-flash** | **yes** | 12/30 | 24.6-57.7% | 0-80% | 32.8 s | 37.6 s | 429 x9, timeout x5, 503 x3, connect x1 |
+| gemini | gemini-3.6-flash | no | 12/30 | 24.6-57.7% | 0-80% | 29.1 s | 41.6 s | 429 x9, timeout x9 |
+| gemini | gemini-3.7-flash | no | 0/30 | 0-11.4% | 0-0% | - | - | 429 x16, 503 x7, timeout x7 |
+| gemini | gemini-3.8-flash | no | 0/40 | 0-8.8% | 0-0% | - | - | 429 x19, 503 x12, timeout x9 |
+| gemini | gemini-flash-latest | no | 0/30 | 0-11.4% | 0-0% | - | - | 429 x19, 503 x6, timeout x5 |
+| groq | openai/gpt-oss-20b (GROQ_MODEL) | yes | 40/40 | 91.2-100% | 100-100% | 0.62 s | 0.84 s | - |
+| groq | openai/gpt-oss-120b | no | 40/40 | 91.2-100% | 100-100% | 0.68 s | 0.90 s | - |
+
+Leaving out the quota-exhausted session 3 (`--report --exclude-session session3-saturday-night`): `gemini-3.5-flash` and `3.6-flash` are both 12/20 (60%, CI 38.7-78.1%), and in session 4 alone, the only run on a fresh quota, both went 8/10. 3.7, 3.8 and `flash-latest` stay at 0, with 429s even on a fresh quota.
 
 What this shows, and what it doesn't:
-- `GEMINI_MODEL` is now `gemini-3.5-flash`, provisionally. It tied 3.6-flash on success and had the shorter tail. It will be re-checked against the remaining sessions.
-- On this free-tier key the Gemini tier is weak whichever model is picked: at best 4/10, and ~28 s per successful call against a 60 s timeout. In practice Groq (40/40, ~0.65 s) is what makes failover reliable.
-- Caveat: all six Gemini candidates share one free-tier key, so some of the 429s may be our own per-project quota rather than provider unreliability. The 503s and timeouts are the provider's. Both sessions are from one Saturday evening, so the remaining sessions (night and morning) test whether this was peak-time load.
-- A data-driven follow-up, not made here: put Groq before Gemini in the chain. On these numbers that would cut worst-case failover latency from ~60 s to under 1 s.
+- **`GEMINI_MODEL` stays `gemini-3.5-flash`** (see `config.py` history item 7). It is statistically tied with 3.6-flash on every cut of the data; 3.5 wins the pre-set tie-break on its tighter slow tail (p95 ~38 s vs ~42 s). With n=30 the honest statement is "tied", not "better".
+- **The Gemini tier is slow and quota-bound on the free plan**, whichever model is picked: 80% on a fresh quota, 0% once it's spent, ~30 s per successful call against a 60 s timeout. Most of its failures are rate limiting: of 126 failures across the five live candidates in sessions 2-4, 72 were 429s, 47 of them in session 3.
+- **Groq (80/80 across both models, ~0.6 s) and Ollama (80/80) are what make the chain reliable.**
+- Caveats: one free-tier key shared by every Gemini candidate, so 429s partly measure our own usage; 4 sessions over ~20 hours, not 5 across several days as planned (the interview deadline came first); and Wilson assumes independent calls while the per-session range (0-80%) shows failures are strongly bursty, so the pooled CI is optimistic.
+- A data-driven follow-up, not made here: put Groq before Gemini in the chain. On these numbers that cuts worst-case failover latency from ~60 s to under 1 s, at the cost of the Gemini tier only being used when Groq is down.
 
-The full table across all sessions replaces this one once they're done.
+`test_failover.py` re-run after the study (2026-11-29): 6/6 pass, with the Gemini test served by `gemini-3.5-flash` in 32.1 s and the Groq test by `gpt-oss-20b` in 5.3 s. Raw data: `runs/reliability.db`.
 
 ## Results & verification
 
