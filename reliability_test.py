@@ -425,10 +425,17 @@ def report(path: str = RESULTS_DB_PATH, exclude_sessions: tuple[str, ...] = ()) 
             " WHERE error_class IS NULL OR error_class NOT IN (?, ?)",
             (PENDING, INTERRUPTED),
         ).fetchall()
-        rows = [r for r in rows if r[2] not in exclude_sessions]
-        cut_off = conn.execute(
-            "SELECT COUNT(*) FROM calls WHERE error_class IN (?, ?)", (PENDING, INTERRUPTED)
-        ).fetchone()[0]
+        # A session can be excluded by its label or by its unique run_id
+        # (labels are free text and could be reused across runs).
+        rows = [r for r in rows if r[2] not in exclude_sessions and r[6] not in exclude_sessions]
+        cut_off = sum(
+            1
+            for label, run_id in conn.execute(
+                "SELECT session_label, run_id FROM calls WHERE error_class IN (?, ?)",
+                (PENDING, INTERRUPTED),
+            )
+            if label not in exclude_sessions and run_id not in exclude_sessions
+        )
     finally:
         conn.close()
 
@@ -481,9 +488,10 @@ def main() -> None:
     parser.add_argument("--skip-ollama", action="store_true",
                         help="cloud candidates only (Ollama calls on CPU are the slow part of a session)")
     parser.add_argument("--report", action="store_true", help="print the summary table and exit")
-    parser.add_argument("--exclude-session", action="append", default=[], metavar="LABEL",
-                        help="leave a session out of --report (repeatable), e.g. one that only "
-                             "measured our own exhausted quota")
+    parser.add_argument("--exclude-session", action="append", default=[], metavar="LABEL_OR_RUN_ID",
+                        help="leave a session out of the report (repeatable; a session label, or a "
+                             "run_id if a label was reused), e.g. one that only measured our own "
+                             "exhausted quota")
     args = parser.parse_args()
 
     if args.report:
@@ -493,7 +501,7 @@ def main() -> None:
         parser.error("--session-label is required for a run (or pass --report)")
     asyncio.run(run_session(args.session_label, args.calls, args.cloud_interval, args.skip_ollama))
     print()
-    report()
+    report(exclude_sessions=tuple(args.exclude_session))
 
 
 if __name__ == "__main__":
