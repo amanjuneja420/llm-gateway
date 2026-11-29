@@ -38,12 +38,18 @@ OLLAMA_TIMEOUT_SECONDS = 120.0
 #      was still listed in /v1beta/models. Its replacement is being chosen
 #      by the remaining reliability sessions (see README's "Backend
 #      reliability study"), not by guessing.
-#   6. gemini-3.5-flash (current, provisional) - after sessions 1-2
-#      (2026-11-28 evening), tied best with 3.6-flash at 4/10 successes and
-#      had the lower latency tail (p95 ~38s vs ~43s). 3.7-flash, 3.8-flash
-#      and gemini-flash-latest went 0/10+ (429s, 503s, timeouts). Gemini is
-#      a weak middle tier on the free plan either way; Groq went 40/40.
-#      Re-checked against the remaining sessions before the PR merges.
+#   6. gemini-3.5-flash (provisional) - after sessions 1-2 (2026-11-28
+#      evening), tied best with 3.6-flash at 4/10 successes and had the
+#      lower latency tail (p95 ~38s vs ~43s). 3.7-flash, 3.8-flash and
+#      gemini-flash-latest went 0/10+ (429s, 503s, timeouts).
+#   7. gemini-3.5-flash (current, confirmed) - after all 4 sessions
+#      (2026-11-28/29, 340 completed calls). Still tied with 3.6-flash: 12/30 each
+#      overall, and 8/10 each in session 4, the only session run on a
+#      fresh daily quota. Kept 3.5 on the tie-break: tighter slow tail
+#      (p95 ~36s vs ~42s). Session 3 (Sat night) was almost all 429s
+#      from our own exhausted free quota, not provider unreliability.
+#      3.7/3.8/flash-latest went 0/100 combined. Gemini is a slow
+#      (~30s), quota-bound middle tier on the free plan; Groq went 80/80.
 GEMINI_MODEL = "gemini-3.5-flash"
 GEMINI_TIMEOUT_SECONDS = 60.0
 
